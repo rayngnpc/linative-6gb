@@ -1,0 +1,38 @@
+# Family U8: image sampling and gather operations (design 5.3).
+# name	exactness
+# Decisions:
+# - Every row in U8 is device-defined (design section 6: texture filtering, LOD selection, and sampler address modes);
+#   2D forms are checked in tests/forms/u8_image_sample.py against a CPU reference at texel centres (and 2x2 quad centres
+#   for gather4) on llvmpipe, RADV, and RTX 5080.
+# - Non-2D dims (1D, 3D, Cube, 2DArray) and depth-compare forms (image_sample_c_lz) lower and validate with spirv-val
+#   across all corpus forms; live execution in forms_run.py awaits frozen tests/vk_run.cpp + tests/forms_run.py support
+#   for non-2D image views and compareEnable samplers.
+# - dim:SQ_RSRC_IMG_CUBE inverse-projects RDNA2's pre-projected (s, t, face_id) coordinates (from v_cube*_f32, s/t in
+#   [1, 2]) back to a 3D direction vector and dispatches Cube vs CubeArray at run time from T# words 4..5
+#   (depth_last > base_array + 5, with slice = floor(face_id / 8)).
+# - a16 unpacks 16-bit half-float coordinates/LOD via frozen f16_to_f32; d16 packs sampled results via frozen
+#   f32_to_f16_rne with the high 16 bits zeroed when an odd number of channels are written.
+# - image_gather4_lz and image_gather4_lz_o dispatch sampled numeric class (float/sint/uint) via image_dispatch_class
+#   and emit OpImageGather (with ImageOffset + ImageGatherExtended for _o, 6-bit signed offsets).
+# - image_gather4_l and image_gather4_l_o lower explicit-LOD gather (forbidden on OpImageGather in SPIR-V) via
+#   OpImageQueryLevels + OpImageQuerySizeLod and 4x OpImageSampleExplicitLod at the mip's 2x2 texel centres (for float
+#   images, preserving all sampler address modes) or 4x OpImageFetch (for integer images).
+# - image_sample_c_lz lowers to OpImageSampleDrefExplicitLod with Lod=0.0 (depth-compare value first in vaddr).
+# - image_sample_d and image_sample_d_cl lower to OpImageSampleExplicitLod with ImageGrad (plus ImageMinLod + CapMinLod
+#   for _cl); for dim:SQ_RSRC_IMG_CUBE, face-space gradients (ds, dt) are mapped to 3D direction derivatives on the face.
+# - image_sample, image_sample_b, image_sample_o and image_get_lod (S3) take implicit derivatives from the pixel quad:
+#   OpImageSampleImplicitLod (Bias, Offset) and OpImageQueryLod in every lane of the quad, outside any exec branch, the
+#   result written under exec; the pixel shell declares QuadDerivativesKHR and RequireFullQuadsKHR (stage_pixel.cpp).
+image_sample_l	device
+image_sample_lz	device
+image_gather4_lz	device
+image_gather4_lz_o	device
+image_gather4_l	device
+image_gather4_l_o	device
+image_sample_c_lz	device
+image_sample_d	device
+image_sample_d_cl	device
+image_sample	device
+image_sample_b	device
+image_sample_o	device
+image_get_lod	device

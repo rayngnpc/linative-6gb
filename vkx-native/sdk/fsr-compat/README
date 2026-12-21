@@ -1,0 +1,3 @@
+FSR portability headers and the SDK patch used by sdk/fg/build.py.
+Copied from larp-native crates/larp-gpu/fsr-vk at 21d12c97 (larp is no longer an engine).
+AMD parts are under LICENSE-AMD.

@@ -1,0 +1,13 @@
+[package]
+name = "nativ64-vkx"
+version = "0.1.0"
+edition = "2024"
+description = "The experimental vkx renderer (direct Vulkan) behind a C ABI, from the vkx-native companion tree"
+publish = false
+links = "vkx"
+build = "build.rs"
+
+[dependencies]
+nativ64 = { path = "../nativ64", features = ["foreign-memory"] }
+nativ64-gpu = { path = "../nativ64-gpu" }
+libc = "0.2"

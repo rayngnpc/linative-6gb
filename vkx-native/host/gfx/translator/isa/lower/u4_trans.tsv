@@ -1,0 +1,41 @@
+# Family U4: transcendental and cube operations (shares frozen float helpers in emit_state.h / src/emit/float.cpp).
+# name	exactness
+# Decisions:
+# - Section 6 float rules: a NaN is a NaN (payloads not reproduced); f32 denormals flushed through frozen `flushf`.
+# - v_cos_f32, v_sin_f32 (tolerance: abs <= 1e-6, exact on NaN/inf/zero sign): input in revolutions, reduced in f32
+#   by `x - roundEven(x)` and folded to [-0.25, 0.25] before `GLSL Sin(2*pi*r)` (with |r| < 2^-14 returning 2*pi*r
+#   directly to avoid fixed-point SFU underflow on tiny inputs). Hardware oracle (gfx1036 dense sweep, 2,097,152
+#   inputs) reaches 10 ULP from correctly rounded; against hardware oracle, llvmpipe and RADV stay within 10 ULP and
+#   RTX 5080 (MUFU.SIN) stays within 3.43e-7 abs (0 NaN/inf/sign diffs). Corpus consumer check (all 26,760 programs,
+#   32,614 v_sin_f32 / 24,768 v_cos_f32): 0 direct float-to-int conversions; 1 equality compare (pid 23417 +0x12c4
+#   `v_cos_f32_e64 clamp` == 0, testing the clamped half-circle).
+# - v_exp_f32 (tolerance: <= 4 ULP), v_log_f32 (tolerance: <= 4 ULP or abs <= 1e-6, exact on +-0/neg/NaN/inf/2^k):
+#   GLSL Exp2/Log2 with denormal flush via `flushf`; `v_log_f32` guards x <= 0 and NaN explicitly (GLSL Log2 is
+#   undefined for x <= 0: +-0 -> -inf, negative/NaN -> qNaN) and gives a power of two its exponent from the bits (the
+#   RTX 5080's Log2 misses all 126 normal powers below one, q70; the fixture checks every power of two exactly).
+#   Exact points held by the devices' own instructions at every power of two (llvmpipe, RADV, RTX 5080, against the
+#   hardware): v_exp_f32 of 0 and of every integer -150..128, v_rcp_f32 of 2^k, v_sqrt_f32 and v_rsq_f32 of 4^k
+#   (both in U3). Hardware oracle (gfx1036 dense sweep) is <= 1 ULP from
+#   correctly rounded; proven against hardware oracle on llvmpipe, RADV and RTX 5080. Corpus consumer check:
+#   v_exp_f32 (148,846 sites): 0 f2i, 6 eq-compares (spline knot endpoints in pids 23246/23248, continuous at boundary);
+#   v_log_f32 (90,199 sites): 0 eq-compares, 2,094 f2i (mip/cascade index truncation; exact powers of two tested).
+# - v_cubeid_f32, v_cubema_f32, v_cubesc_f32, v_cubetc_f32 (exact): axis selected on denormal-flushed magnitudes
+#   with ordered compares (NaN fails >= and < 0); cubesc/cubetc return raw (unflushed) coordinate bits with sign flip;
+#   cubema returns 2 * major with zero normalized to +0.
+# - v_exp_f16, v_cos_f16, v_sin_f16 (tolerance: <= 1 f16 ULP, preserved half bit-exact, NaN/inf/zero-sign exact):
+#   widened via frozen `f16_to_f32` (preserving f16 denormals), computed in f32, rounded via frozen `f32_to_f16_rne`.
+#   Plain forms preserve destination bits 31:16 (confirmed across all 65,536 patterns in hardware dense sweep);
+#   `v_exp_f16_sdwa` handles `dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE` and `src0_sel:WORD_1/DWORD`. Hardware dense
+#   sweep: v_exp_f16 0 ULP, v_sin_f16/v_cos_f16 <= 1 ULP across all 65,536 patterns. Corpus consumer check: 0 eq-compares
+#   and 0 float-to-int conversions across all 16 corpus sites (12 v_exp_f16, 2 v_sin_f16, 2 v_cos_f16).
+v_cos_f32	tolerance
+v_sin_f32	tolerance
+v_exp_f32	tolerance
+v_log_f32	tolerance
+v_cubetc_f32	exact
+v_cubesc_f32	exact
+v_cubema_f32	exact
+v_cubeid_f32	exact
+v_exp_f16	tolerance
+v_cos_f16	tolerance
+v_sin_f16	tolerance

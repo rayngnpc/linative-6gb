@@ -1,0 +1,158 @@
+#version 460
+// The GPU detile (gpu_detile.h): a console texture's tiled bytes, read as a buffer, into a texture's subresources, for
+// every subresource of a batch of textures in one dispatch. Each element (texel, or block of a compressed format) is
+// read from the byte offset the console's swizzle equation gives (xg_layout.h, XgSubresourceAddressing):
+//   linear: z * z_stride + y * row_pitch + x * bpe
+//   tiled:  (z >> log2_tile_d) * z_stride + ((y >> log2_tile_h) * tiles_x + (x >> log2_tile_w)) * tile_bytes
+//           + lut[lut_x + (x & (tile_w - 1)) + origin_x] + lut[lut_y + ...] + lut[lut_z + ...]
+// Built twice. TO_IMAGES: each invocation stores one element into the image through an unsigned view of its size
+// (planes: a mip's layers; volumes: a mip), units being elements. Otherwise: each invocation writes one 16-byte unit
+// of a linear row (16 / bpe elements; past the row's width, zero) for vkCmdCopyBufferToImage.
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_buffer_reference_uvec2 : require
+#ifdef TO_IMAGES
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set = 0, binding = 0) writeonly uniform uimage2DArray planes[16];
+layout(set = 0, binding = 1) writeonly uniform uimage3D volumes[16];
+#elif defined(TO_IMAGES_HEAP)
+#extension GL_EXT_nonuniform_qualifier : require
+layout(set = 0, binding = 0) writeonly uniform uimage2DArray planes[];
+layout(set = 0, binding = 1) writeonly uniform uimage3D volumes[];
+#endif
+layout(local_size_x = 64) in;
+
+// One subresource (gpu_detile.cpp, Job; 80 bytes).
+struct Job {
+    uvec2 src;        // page_count 0: device address of the subresource's addressing origin; else its page table's
+    uvec2 dst;        // its first linear row's device address; TO_IMAGES: (view slot | volume << 8, layer)
+    uint first_group; // first workgroup of this job (jobs in increasing order)
+    uint units_x;     // units a row: 16-byte units; TO_IMAGES: elements
+    uint rows;        // rows (elements) per slice
+    uint slices;      // depth slices (a volume's mip), else 1
+    uint z_stride;    // source bytes between z groups (tiled) or depth slices (linear)
+    uint row_pitch;   // source bytes between rows (linear only)
+    uint tiles_x;     // tiles per tile row (tiled only)
+    uint tile_bytes;  // bytes a tile (tiled only)
+    uint shape;       // log2 bpe | log2 tile w << 4 | log2 tile h << 8 | log2 tile d << 12 | linear << 16
+    uint origin;      // origin x | y << 8 | z << 16 (in-tile, packed mip tail)
+    uint lut_xy;      // lut_x | lut_y << 16
+    uint lut_z_width; // lut_z | width (elements a row) << 16
+    // Paged source (page_count > 0): the subresource's origin is byte src_page_off of page src_base_page of the
+    // table at src, one device address a 64 KiB page. The planner proves every read falls inside the table.
+    uint src_base_page;
+    uint src_page_off;
+    uint page_count;
+    uint pad;
+};
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Jobs { Job job[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Luts { uint lut[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer PageTable { uvec2 addr[]; };
+layout(buffer_reference, std430, buffer_reference_align = 4) readonly buffer Src4 { uint v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 8) readonly buffer Src8 { uvec2 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) readonly buffer Src16 { uvec4 v[]; };
+layout(buffer_reference, std430, buffer_reference_align = 16) writeonly buffer Dst { uvec4 v[]; };
+layout(push_constant) uniform Push {
+    Jobs jobs;
+    Luts luts;
+    uint job_count;
+    uint groups_x; // workgroups per dispatch row: group = id.y * groups_x + id.x
+} p;
+
+// The byte offset of element x of a row whose offset (y and z parts) is row_off.
+uint element_offset(Job j, uint row_off, uint x, uint bpe, uint ltw, bool linear) {
+    return row_off + (linear ? x * bpe
+                             : (x >> ltw) * j.tile_bytes +
+                                   p.luts.lut[(j.lut_xy & 0xffffu) + (x & ((1u << ltw) - 1u)) + (j.origin & 0xffu)]);
+}
+
+// The element at `off` of the subresource: 1, 2 or 4 bytes through the dword holding it, 8 and 16 bytes whole (an
+// element never straddles a 64 KiB page: it and the page are aligned to its size).
+uvec4 load_element(Job j, uint off, uint bpe) {
+    uvec2 src = j.src;
+    if (j.page_count != 0u) {
+        const uint in_page = j.src_page_off + off;
+        const uint page = j.src_base_page + (in_page >> 16);
+        if (page >= j.page_count) // never, by the planner's proof; a read outside the table reads zero
+            return uvec4(0u);
+        src = PageTable(j.src).addr[page];
+        off = in_page & 0xffffu;
+    }
+    if (bpe == 16u)
+        return Src16(src).v[off >> 4];
+    if (bpe == 8u)
+        return uvec4(Src8(src).v[off >> 3], 0u, 0u);
+    const uint word = Src4(src).v[off >> 2];
+    return uvec4(bpe == 4u ? word : bitfieldExtract(word, int((off & 3u) * 8u), int(bpe * 8u)), 0u, 0u, 0u);
+}
+
+void main() {
+    const uint group = gl_WorkGroupID.y * p.groups_x + gl_WorkGroupID.x;
+    // The job holding this workgroup: the last whose first_group <= group (uniform over the workgroup).
+    uint lo = 0, hi = p.job_count;
+    while (hi - lo > 1) {
+        const uint mid = (lo + hi) >> 1;
+        if (p.jobs.job[mid].first_group <= group)
+            lo = mid;
+        else
+            hi = mid;
+    }
+    const Job j = p.jobs.job[lo];
+    const uint unit = (group - j.first_group) * 64 + gl_LocalInvocationID.x;
+    const uint ux = unit % j.units_x, row = unit / j.units_x;
+    if (row >= j.rows * j.slices)
+        return;
+    const uint y = row % j.rows, z = row / j.rows;
+
+    const uint lbpe = j.shape & 15u, bpe = 1u << lbpe;
+    const uint ltw = (j.shape >> 4) & 15u, lth = (j.shape >> 8) & 15u, ltd = (j.shape >> 12) & 15u;
+    const bool linear = ((j.shape >> 16) & 1u) != 0;
+    const uint width = j.lut_z_width >> 16;
+    uint row_off;
+    if (linear) {
+        row_off = z * j.z_stride + y * j.row_pitch;
+    } else {
+        const uint oy = (j.origin >> 8) & 0xffu, oz = j.origin >> 16;
+        row_off = (z >> ltd) * j.z_stride + (y >> lth) * j.tiles_x * j.tile_bytes +
+                  p.luts.lut[(j.lut_xy >> 16) + (y & ((1u << lth) - 1u)) + oy] +
+                  p.luts.lut[(j.lut_z_width & 0xffffu) + (z & ((1u << ltd) - 1u)) + oz];
+    }
+#ifdef TO_IMAGES
+    const uvec4 v = load_element(j, element_offset(j, row_off, ux, bpe, ltw, linear), bpe);
+    const uint slot = j.dst.x & 0xffu;
+    if ((j.dst.x >> 8) != 0u)
+        imageStore(volumes[nonuniformEXT(slot)], ivec3(ux, y, z), v);
+    else
+        imageStore(planes[nonuniformEXT(slot)], ivec3(ux, y, j.dst.y), v);
+#elif defined(TO_IMAGES_HEAP)
+    const uvec4 v = load_element(j, element_offset(j, row_off, ux, bpe, ltw, linear), bpe);
+    const uint slot = j.dst.x & 0xffffffu;
+    if ((j.dst.x >> 24) != 0u)
+        imageStore(volumes[nonuniformEXT(slot)], ivec3(ux, y, z), v);
+    else
+        imageStore(planes[nonuniformEXT(slot)], ivec3(ux, y, j.dst.y), v);
+#else
+    const uint per_unit = 16u >> lbpe, x0 = ux * per_unit;
+    uvec4 out_v = uvec4(0);
+    if (bpe >= 8u) {
+        for (uint k = 0; k < per_unit; ++k)
+            if (x0 + k < width) {
+                const uvec4 e = load_element(j, element_offset(j, row_off, x0 + k, bpe, ltw, linear), bpe);
+                if (bpe == 16u)
+                    out_v = e;
+                else if (k == 0u)
+                    out_v.xy = e.xy;
+                else
+                    out_v.zw = e.xy;
+            }
+    } else {
+        // 1, 2 or 4 bytes an element, packed into the unit's dwords.
+        uint w[4] = uint[4](0u, 0u, 0u, 0u);
+        for (uint k = 0; k < per_unit && x0 + k < width; ++k) {
+            const uint e = load_element(j, element_offset(j, row_off, x0 + k, bpe, ltw, linear), bpe).x;
+            w[(k * bpe) >> 2] |= e << (((k * bpe) & 3u) * 8u);
+        }
+        out_v = uvec4(w[0], w[1], w[2], w[3]);
+    }
+    Dst(j.dst).v[(z * j.rows + y) * j.units_x + ux] = out_v;
+#endif
+}

@@ -1,0 +1,22 @@
+# Vector registers indexed by M0 (src/lower/movrel.cpp, tests/forms/movrel.py).
+# name	exactness
+# Decisions:
+# - What the console does (hardware oracle, native/shader/hw/movrel.py; both waves, 16 and 24 registers allocated):
+#   the register is the base plus M0 taken as an unsigned 32-bit number, not wrapped (M0 0xffffffff past base v5 is
+#   past the allocation, not v4); at or past the wave's allocation a read gives v0 and a write is dropped. M0 is a
+#   scalar, so the index is the same in every lane.
+# - The allocation is the program's VGPR count (FSSM +0x110 bits 15:0) rounded up to RSRC1's granule, 4 registers in
+#   wave64 and 8 in wave32. The field is inferred to be the count; checked against all 26,760 programs (2026-11-24,
+#   local/native/xlat-pops/vgprs.py) it equals the highest register the reachable code names + 1 in 26,609, is 1 to 3
+#   above it in 151 (none uses v_movrel) and is never below. Without a header (instruction tests): the highest
+#   register a VALU operand names + 1, rounded the same way.
+# - Lowered as a switch on M0 with one case per register from the base to the allocation (a uniform branch and one
+#   load or store, not a select chain); the default reads v0 or writes nothing. Registers the program never names
+#   (between its highest named and the allocation's rounding, at most 3 or 7) read 0 and take no write: on the
+#   console they hold whatever the wave's allocation held before.
+# - Refused: v_movreld in a mesh program (its analyses take a write to be its named destination). In a mesh program a
+#   v_movrels's lane class joins every register it may read (stage_mesh.cpp operands()). In a compute program a
+#   v_movrels's result varies if any register it may read does, and a v_movreld joins its value's class into every
+#   register from its base on and leaves them of no known value (stage_compute.cpp, convergent.cpp).
+v_movrels_b32	exact
+v_movreld_b32	exact

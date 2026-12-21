@@ -1,0 +1,15 @@
+name	id	args	ret	convert	params	doc
+advance	88fe2cc95483dae3	iii	-	-	hours,minutes,seconds	Move the game clock forward by hours, minutes and seconds
+advance_to	1772f4e2fe7b8af5	iii	-	-	hour,minute,second	Move the game clock forward to the time of day hour (0 to 23), minute, second
+day	8d85df810e9c5634	i	i	-	seconds	Day of the month of a time in seconds since 1970-01-01; 1 is the first day
+frame_count	030eff3e882056a7	-	i	-	-	Frame counter of the game; rises by 1 each frame
+frame_time	eb31c3c7a18dfdd6	-	f	-	-	Duration of the last frame in seconds
+hour	bf3452b158bc08f6	i	i	-	seconds	Hour, 0 to 23, of a time in seconds since 1970-01-01
+is_past	c2141194b0cd85a4	i	b	-	seconds	True when the game date and time is past the time in seconds since 1970-01-01
+minute	07ae058bddd392ec	i	i	-	seconds	Minute of a time in seconds since 1970-01-01
+month	352e720374f7bcbc	i	i	-	seconds	Month of a time in seconds since 1970-01-01; 0 is January, 1 is February
+reset_minute_length	d20e6baf34f4cf18	-	-	-	-	Set the length of one game minute back to its start value
+second	c47df8e8ce79af1c	i	i	-	seconds	Second of a time in seconds since 1970-01-01
+set_minute_length	b7253097fb1124c7	i	-	-	milliseconds	Set the length of one game minute in real milliseconds
+set_time_scale	af7ab7a9697d509f	f	-	-	scale	Set the speed of game time as a fraction of real time; 1 is normal speed, below 1 is slower
+year	4eea37250e2a1346	i	i	-	seconds	Year of a time in seconds since 1970-01-01

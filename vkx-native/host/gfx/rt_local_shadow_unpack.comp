@@ -1,0 +1,33 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Unpacks CS_DenoiseShadowMaskPoissonDisc's (#23577) 6-bit sqrt(shadow) + 2-bit penumbra atlas
+// (g_CShadowMask_BankedFormat3ETargets[idx], R8_UINT) into 8-bit linear shadow (0..255) in
+// g_CShadowMask_TraceResolveFormat3ETarget (R8_UINT, unused after #23577).
+//
+// Preserves the 6-bit banked target untouched so next frame's CS_TraceShadowRays_* temporal
+// history reprojection (#23584..#23588) keeps its exact 6-bit sqrt + 2-bit penumbra payload,
+// while every deferred/forward consumer of t232 (table0+0x1220, which divides by 255.0) reads
+// linear 8-bit shadow values with no 8x8 tile-boundary discontinuity.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform utexture2D u_src;
+layout(set = 0, binding = 1, r8ui) uniform writeonly uimage2D u_dst;
+
+layout(push_constant) uniform UnpackPush {
+    uint width;
+    uint height;
+}
+pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height)
+        return;
+
+    uint raw = texelFetch(u_src, ivec2(gid), 0).r;
+    // Matches #23577 / #23588: 0x3c820821 = 1.0 / 63.0f, squared to recover linear shadow in [0, 1].
+    float s = float(raw & 63u) * 0.0158730168;
+    uint out8 = uint(clamp(s * s, 0.0, 1.0) * 255.0 + 0.5);
+    imageStore(u_dst, ivec2(gid), uvec4(out8, 0u, 0u, 0u));
+}

@@ -1,0 +1,19 @@
+# Family U7: buffer and global atomics.
+# name	exactness
+# Decisions:
+# - glc returns the previous value into vdst; without glc no destination write occurs.
+# - Active OOB or unaligned buffer atomics leave memory untouched and return 0 when glc is set (measured on gfx1036).
+# - global_atomic_fmin/fmax use a 32-bit OpAtomicCompareExchange CAS loop so no float-atomic extension is required.
+buffer_atomic_add	exact
+buffer_atomic_or	exact
+buffer_atomic_and	exact
+buffer_atomic_umin	exact
+buffer_atomic_umax	exact
+buffer_atomic_smin	exact
+buffer_atomic_smax	exact
+buffer_atomic_swap	exact
+buffer_atomic_cmpswap	exact
+global_atomic_add	exact
+global_atomic_sub	exact
+global_atomic_fmin	exact
+global_atomic_fmax	exact

@@ -1,0 +1,118 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_ARB_gpu_shader_int64 : require
+
+// Prepares ExecuteIndirect argument records for the card in a dense scratch copy, never modifying the guest's buffer
+// (IndirectArgsPrep in vk_translate_draws.cpp):
+//   - scales a dispatch record's X group count by `scale_x` (translator Description::wave_groups > 1);
+//   - with work_words but no ring, checks dispatch axes only (after 64-bit scaling). No product limit or reporting.
+//   - with the indirect-argument sentinel (`ring_va` set; indirect_sentinel.h), checks each record the consumer will
+//     run: words 0..2 against `cap` (the device's group-count limits) and the product of the work words against
+//     `work_cap`. A violating record is clamped to zero work and reported into the sentinel's ring. A count word above
+//     `count` (the signature's maxCount) is reported too, but passed on unchanged: the API caps it at maxCount, so the
+//     card runs every record up to maxCount, and each of those is checked.
+// The dense records are `words` dwords each; a count word follows the last record.
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Src {
+    uint w[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer Dst {
+    uint w[];
+};
+// The sentinel's ring: a head counter, then 16-dword reports (IndirectSentinel::Report).
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Ring {
+    uint head;
+    uint pad[15];
+    uint rec[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t src_va;   // the guest's first record
+    uint64_t dst_va;   // the dense copy (count word after the records)
+    uint64_t count_va; // the guest's count word, or 0
+    uint64_t ring_va;  // optional report ring
+    uint stride_bytes; // the guest stride, or 0 for a table of held {address, scale} pairs
+    uint count;        // records to prepare (the signature's maxCount)
+    uint scale_x;      // multiplies word 0
+    uint words;        // dwords per record (3..5)
+    uint cap0, cap1, cap2;
+    uint work_words; // the record's work is the product of words 0 .. work_words-1
+    uint64_t work_cap;
+    uint op_id;     // IndirectSentinel::note_op
+    uint ring_mask; // reports in the ring - 1
+} pc;
+
+const uint kWhyAxis = 1u;  // a group count above the device's limit
+const uint kWhyWork = 2u;  // the record's work above the sentinel's cap
+const uint kWhyCount = 4u; // the count word above maxCount
+
+void report(uint record, uint why, uint v[5]) {
+    Ring ring = Ring(pc.ring_va);
+    const uint idx = atomicAdd(ring.head, 1u);
+    const uint at = (idx & pc.ring_mask) * 16u;
+    ring.rec[at + 1u] = pc.op_id;
+    ring.rec[at + 2u] = record;
+    ring.rec[at + 3u] = why;
+    for (uint k = 0u; k < 5u; ++k)
+        ring.rec[at + 4u + k] = v[k];
+    ring.rec[at + 9u] = pc.scale_x;
+    memoryBarrierBuffer();
+    ring.rec[at] = idx + 1u; // last: the host reads a report only once its sequence word is in place
+}
+
+void main() {
+    const uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count)
+        return;
+    const bool checking = pc.ring_va != 0ul;
+    const uint words = pc.words;
+    const uint64_t dst_stride = uint64_t(words) * 4ul;
+    uint live = pc.count;
+    if (pc.count_va != 0ul) {
+        const uint c = Src(pc.count_va).w[0];
+        if (i == 0u) {
+            Dst(pc.dst_va + uint64_t(pc.count) * dst_stride).w[0] = c;
+            if (checking && c > pc.count) {
+                uint v[5] = uint[5](c, pc.count, 0u, 0u, 0u);
+                report(0xffffffffu, kWhyCount, v);
+            }
+        }
+        live = min(c, pc.count);
+    }
+    uint64_t address = pc.src_va + uint64_t(i) * uint64_t(pc.stride_bytes);
+    uint scale = pc.scale_x;
+    if (pc.stride_bytes == 0u) {
+        Src held = Src(pc.src_va + uint64_t(i) * 16ul);
+        address = uint64_t(held.w[0]) | (uint64_t(held.w[1]) << 32);
+        scale = held.w[2];
+    }
+    Src src = Src(address);
+    Dst dst = Dst(pc.dst_va + uint64_t(i) * dst_stride);
+    uint v[5] = uint[5](0u, 0u, 0u, 0u, 0u);
+    for (uint k = 0u; k < words && k < 5u; ++k)
+        v[k] = src.w[k];
+    const uint64_t x0 = uint64_t(v[0]) * uint64_t(scale);
+    uint why = 0u;
+    if (pc.work_words != 0u && i < live) {
+        const uint64_t axis[3] = uint64_t[3](x0, uint64_t(v[1]), uint64_t(v[2]));
+        const uint caps[3] = uint[3](pc.cap0, pc.cap1, pc.cap2);
+        uint64_t work = 1ul;
+        for (uint k = 0u; k < 3u; ++k) {
+            if (k < words && axis[k] > uint64_t(caps[k]))
+                why |= kWhyAxis;
+            if (checking && k < pc.work_words) {
+                if (axis[k] != 0ul && work > pc.work_cap / axis[k])
+                    why |= kWhyWork;
+                else
+                    work *= axis[k];
+            }
+        }
+        if (checking && why != 0u)
+            report(i, why, v);
+    }
+    dst.w[0] = why != 0u ? 0u : uint(x0);
+    for (uint k = 1u; k < words && k < 5u; ++k)
+        dst.w[k] = (why != 0u && k < pc.work_words) ? 0u : v[k];
+}

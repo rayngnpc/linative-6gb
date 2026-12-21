@@ -1,0 +1,221 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 14:39:11 +0000
+Subject: [PATCH 03/11] Linux: overlay host for native plugins, and
+ vise-console
+
+The Linux core enables the overlay capability and exports an overlay host:
+vise_core_set_ui_bridge (the drawing process's table, laid out as
+vise_luau_ui_bridge_v1), vise_core_overlay_frame (plugins' UI tabs while open,
+their HUD always, through a vise_draw_api_v1 over that table),
+vise_core_overlay_key (Windows virtual keys) and vise_core_input_capture.
+vise_core_get_ui_bridge returns the host's table on Linux.
+
+vise-console builds as libvise-console.so: memory reads with
+process_vm_readv, the game image from vise_core_get_status, and the input
+capture through the core. Its typing and PEEK tests run on Linux.
+---
+ core/include/vise/core_runtime.h             | 17 +++++
+ plugins/vise-console/CMakeLists.txt          | 14 ++++-
+ plugins/vise-console/src/plugin.cpp          | 66 +++++++++++++++++++-
+ plugins/vise-console/tests/console_tests.cpp | 10 ++-
+ 4 files changed, 104 insertions(+), 3 deletions(-)
+
+diff --git a/core/include/vise/core_runtime.h b/core/include/vise/core_runtime.h
+index 9b4d3a9..893cc43 100644
+--- a/core/include/vise/core_runtime.h
++++ b/core/include/vise/core_runtime.h
+@@ -94,6 +94,23 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void);
+  * `out_bridge` up to `bridge_size` bytes. Returns 1 on success, 0 on error. */
+ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size);
+ 
++/* Plugins ask the host to keep the keyboard for them (1) or give it back to the
++ * game (0), e.g. while a console takes typing. vise_core_input_capture reads it. */
++VISE_CORE_API void VISE_CALL vise_core_set_input_capture(int active);
++#ifndef _WIN32
++VISE_CORE_API int VISE_CALL vise_core_input_capture(void);
++
++/* Linux: the overlay host. The process that draws the game gives its UI draw
++ * bridge (laid out as vise_luau_ui_bridge_v1; kept for the process's life,
++ * once), calls vise_core_overlay_frame at each present on the thread that draws
++ * (plugins' UI tabs while overlay_open, their HUD always), and sends the game
++ * window's keys as Windows virtual keys with VISE_KEY_MOD_* modifiers. Each
++ * returns 1 when it reached the core. */
++VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t bridge_size);
++VISE_CORE_API int VISE_CALL vise_core_overlay_frame(int overlay_open);
++VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_t modifiers);
++#endif
++
+ /* Copies the game UI table (vise_gameui_api_v1, <vise/game_ui.hpp>) that
+  * vise-luau.asi receives into `out_api`, up to `api_size` bytes; the copy's
+  * `size` field is the number of bytes written, so check
+diff --git a/plugins/vise-console/CMakeLists.txt b/plugins/vise-console/CMakeLists.txt
+index 52e3300..fa12be9 100644
+--- a/plugins/vise-console/CMakeLists.txt
++++ b/plugins/vise-console/CMakeLists.txt
+@@ -20,12 +20,24 @@ if(VISE_BUILD_PLUGINS)
+     add_library(vise_console_asi SHARED src/plugin.cpp)
+     console_target(vise_console_asi)
+     target_link_libraries(vise_console_asi PRIVATE vise_console_engine)
+-    set_target_properties(vise_console_asi PROPERTIES PREFIX "" OUTPUT_NAME "vise-console" SUFFIX ".asi")
++    if(WIN32)
++        set_target_properties(vise_console_asi PROPERTIES PREFIX "" OUTPUT_NAME "vise-console" SUFFIX ".asi")
++    else()
++        # Linux: a plugin the core loads from plugins/ (libvise-console.so).
++        set_target_properties(vise_console_asi PROPERTIES
++            PREFIX "lib" OUTPUT_NAME "vise-console" SUFFIX ".so" POSITION_INDEPENDENT_CODE ON)
++        target_include_directories(vise_console_asi PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
++        target_link_libraries(vise_console_asi PRIVATE ${CMAKE_DL_LIBS})
++    endif()
+ endif()
+ 
+ if(BUILD_TESTING)
+     add_executable(vise_console_tests tests/console_tests.cpp src/plugin.cpp)
+     console_target(vise_console_tests)
++    if(NOT WIN32)
++        target_include_directories(vise_console_tests PRIVATE "${PROJECT_SOURCE_DIR}/core/include")
++        target_link_libraries(vise_console_tests PRIVATE ${CMAKE_DL_LIBS})
++    endif()
+     target_link_libraries(vise_console_tests PRIVATE vise_console_engine)
+     add_test(NAME vise.offline.console_unit COMMAND vise_console_tests
+         "${PROJECT_SOURCE_DIR}/profiles/1.0.2.1.json")
+diff --git a/plugins/vise-console/src/plugin.cpp b/plugins/vise-console/src/plugin.cpp
+index 5f005eb..d447fb4 100644
+--- a/plugins/vise-console/src/plugin.cpp
++++ b/plugins/vise-console/src/plugin.cpp
+@@ -12,6 +12,20 @@
+ #define WIN32_LEAN_AND_MEAN
+ #define NOMINMAX
+ #include <windows.h>
++#elif defined(__linux__)
++#include <dlfcn.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <vise/core_runtime.h>
++#define VISE_CONSOLE_LINUX 1
++// The Windows virtual keys the host sends (vise_core_overlay_key).
++enum : uint32_t {
++    VK_BACK = 0x08, VK_TAB = 0x09, VK_RETURN = 0x0D, VK_ESCAPE = 0x1B, VK_SPACE = 0x20,
++    VK_PRIOR = 0x21, VK_NEXT = 0x22, VK_UP = 0x26, VK_DOWN = 0x28,
++    VK_NUMPAD0 = 0x60, VK_NUMPAD9 = 0x69, VK_OEM_1 = 0xBA, VK_OEM_3 = 0xC0,
++    VK_OEM_4 = 0xDB, VK_OEM_7 = 0xDE,
++};
+ #endif
+ 
+ namespace {
+@@ -43,6 +57,11 @@ fs::path pluginDirectory()
+         if (n && n < std::size(path))
+             return fs::path(path).parent_path();
+     }
++#elif defined(VISE_CONSOLE_LINUX)
++    static const char marker = 0;
++    Dl_info info{};
++    if (dladdr(&marker, &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] == '/')
++        return fs::path(info.dli_fname).parent_path();
+ #endif
+     return fs::current_path() / "plugins";
+ }
+@@ -127,6 +146,44 @@ uint64_t moduleBase(const std::string& name)
+     return reinterpret_cast<uintptr_t>(GetModuleHandleA(name == "module" ? nullptr : name.c_str()));
+ }
+ 
++#elif defined(VISE_CONSOLE_LINUX)
++// VISE's core, already in the process (loaded with RTLD_LOCAL, so found by name).
++void* coreLibrary()
++{
++    static void* const core = dlopen("libvise_core.so", RTLD_NOW | RTLD_NOLOAD);
++    return core;
++}
++
++bool readMemory(uint64_t address, std::span<uint8_t> bytes)
++{
++    // The kernel copies and refuses unmapped pages instead of faulting.
++    while (!bytes.empty()) {
++        iovec local{bytes.data(), bytes.size()};
++        iovec remote{reinterpret_cast<void*>(static_cast<uintptr_t>(address)), bytes.size()};
++        const ssize_t n = process_vm_readv(getpid(), &local, 1, &remote, 1, 0);
++        if (n <= 0)
++            return false;
++        bytes = bytes.subspan(static_cast<size_t>(n));
++        address += static_cast<uint64_t>(n);
++    }
++    return true;
++}
++
++// The game image the core matched; the game's own name or "module" names it.
++uint64_t moduleBase(const std::string& name)
++{
++    if (name != "module" && name != "game_scarlett_master.exe")
++        return 0;
++    using StatusFn = int (VISE_CALL *)(vise_core_status_info_t*);
++    void* core = coreLibrary();
++    auto fn = core ? reinterpret_cast<StatusFn>(dlsym(core, "vise_core_get_status")) : nullptr;
++    vise_core_status_info_t status{};
++    status.size = sizeof(status);
++    return fn && fn(&status) ? status.matched_image_base : 0;
++}
++#endif
++
++#if defined(_WIN32) || defined(VISE_CONSOLE_LINUX)
+ char translate(uint32_t vk, bool shift)
+ {
+     if (vk >= 'A' && vk <= 'Z')
+@@ -206,6 +263,13 @@ struct State {
+             if (auto fn = reinterpret_cast<SetCaptureFn>(::GetProcAddress(core, "vise_core_set_input_capture")))
+                 fn(open ? 1 : 0);
+         }
++#elif defined(VISE_CONSOLE_LINUX)
++        // The host keeps the game window's keys from the game while the console is open.
++        using SetCaptureFn = void (VISE_CALL *)(int);
++        if (void* core = coreLibrary()) {
++            if (auto fn = reinterpret_cast<SetCaptureFn>(dlsym(core, "vise_core_set_input_capture")))
++                fn(open ? 1 : 0);
++        }
+ #endif
+     }
+ 
+@@ -326,7 +390,7 @@ void VISE_CALL onKey(void*, uint32_t vk, int32_t down, uint32_t mods) try
+             s->setOpen(!s->open);
+         return;
+     }
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(VISE_CONSOLE_LINUX)
+     if (!s->open || (mods & (VISE_KEY_MOD_CTRL | VISE_KEY_MOD_ALT)))
+         return;
+     switch (vk) {
+diff --git a/plugins/vise-console/tests/console_tests.cpp b/plugins/vise-console/tests/console_tests.cpp
+index aa02110..bb3ef51 100644
+--- a/plugins/vise-console/tests/console_tests.cpp
++++ b/plugins/vise-console/tests/console_tests.cpp
+@@ -20,6 +20,8 @@
+ #define NOMINMAX
+ #endif
+ #include <windows.h>
++#elif defined(__linux__)
++#include <dlfcn.h>
+ #endif
+ 
+ VISE_PLUGIN_ENTRY(const vise_host_api_v1*, vise_plugin_info_v1*);
+@@ -326,7 +328,7 @@ void pluginTests()
+     };
+     f.hud(nullptr, &d);
+     CHECK(f.labels > 0);
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__linux__)
+     auto type = [&](std::string_view line) {
+         for (char c : line)
+             f.key(nullptr, static_cast<uint32_t>(c), 1, 0);
+@@ -517,6 +519,12 @@ std::filesystem::path pluginRoot()
+     const auto n = GetModuleFileNameW(nullptr, path, static_cast<DWORD>(std::size(path)));
+     if (n && n < std::size(path))
+         return std::filesystem::path(path).parent_path().parent_path();
++#elif defined(__linux__)
++    // As the plugin finds it: its module's path when absolute, else the current folder.
++    static const char marker = 0;
++    Dl_info info{};
++    if (dladdr(&marker, &info) != 0 && info.dli_fname != nullptr && info.dli_fname[0] == '/')
++        return std::filesystem::path(info.dli_fname).parent_path().parent_path();
+ #endif
+     return std::filesystem::current_path();
+ }

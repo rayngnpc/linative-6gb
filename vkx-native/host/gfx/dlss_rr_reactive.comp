@@ -1,0 +1,45 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Synthesizes a DLSS 4 Ray Reconstruction reactive mask (BiasCurrentColorMask, R8_UNORM) from
+// pre-transparency vs post-transparency linear HDR scene color when the game provides no reactive mask.
+//   - binding 0: u_before (pre-transparency linear HDR scene color, rr_color_before_transp_)
+//   - binding 1: u_after  (post-transparency linear HDR scene color, eval_params.color)
+//   - binding 2: u_out    (synthesized reactive mask, R8_UNORM, VK_IMAGE_LAYOUT_GENERAL)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_before;
+layout(set = 0, binding = 1) uniform texture2D u_after;
+layout(set = 0, binding = 2, r8) uniform writeonly image2D u_out;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+    float scale;
+    float threshold;
+} pc;
+
+vec3 perceptual_tonemap(vec3 c) {
+    vec3 clamped = max(c, vec3(0.0));
+    return clamped / (vec3(1.0) + clamped);
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.width || gid.y >= pc.height)
+        return;
+
+    ivec2 pix = ivec2(gid);
+    vec3 before = texelFetch(u_before, pix, 0).rgb;
+    vec3 after = texelFetch(u_after, pix, 0).rgb;
+
+    if (any(isnan(before)) || any(isinf(before)) || any(isnan(after)) || any(isinf(after))) {
+        imageStore(u_out, pix, vec4(0.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec3 diff_rgb = abs(perceptual_tonemap(after) - perceptual_tonemap(before));
+    float diff = max(diff_rgb.r, max(diff_rgb.g, diff_rgb.b));
+    float reactive = smoothstep(pc.threshold, pc.threshold + 0.25, diff * pc.scale);
+    imageStore(u_out, pix, vec4(clamp(reactive, 0.0, 1.0), 0.0, 0.0, 0.0));
+}

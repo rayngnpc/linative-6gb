@@ -1,0 +1,40 @@
+# Family U3: vector float arithmetic (shares frozen float helpers in emit_state.h / src/emit/float.cpp).
+# name	exactness
+# Decisions:
+# - Section 6 float rules: a NaN is a NaN (bits not reproduced; fixtures accept any NaN); denormals flushed via frozen flushf.
+# - v_mul_legacy_f32 / v_mad_legacy_f32 use frozen fmul_legacy (zero rule + flush); v_mad_legacy_f32 is RDNA1-only
+#   (gfx1036 decodes its opcode as fused v_fma_legacy_f32), so the interpreter is its oracle.
+# - v_mad_f32 / v_mac_f32 / v_madak_f32 are RDNA1-only (not fused; product rounded and flushed before add); interpreter is the oracle.
+# - v_rcp_f32, v_rcp_iflag_f32, v_rsq_f32, v_sqrt_f32 are ulp1 (within 1 ulp of oracle; neither GPU rounds 1/x or sqrt correctly,
+#   and console documents 1 ulp; section 6 corpus check on v_sqrt_f32 across all 14,511 programs using it: 10 equality-compare
+#   sites in 9 programs — 9 compare against 0 where sqrt(x)==0 is exact, 1 in 25560 tests argmax of four v_sqrt_f32 values;
+#   5 v_cvt_u32_f32 sites in 5 programs (integer Euclidean radius); 645 rounding sites in 333 programs).
+# - v_add_f64 emits OpCapability Float64 + feat_float64; f64 denormals are kept (MODE=0xc0) even on llvmpipe via 2^64 scaling.
+# - DPP forms (12 forms on v_add_f32, v_max_f32, v_min_f32) are refused by frozen check_valu_form (owned by S3/S4).
+v_mul_legacy_f32	exact
+v_add_f32	exact
+v_sub_f32	exact
+v_subrev_f32	exact
+v_mul_f32	exact
+v_fma_f32	exact
+v_fmac_f32	exact
+v_fmaak_f32	exact
+v_mad_f32	exact
+v_mac_f32	exact
+v_madak_f32	exact
+v_mad_legacy_f32	exact
+v_max_f32	exact
+v_min_f32	exact
+v_max3_f32	exact
+v_min3_f32	exact
+v_med3_f32	exact
+v_ceil_f32	exact
+v_floor_f32	exact
+v_trunc_f32	exact
+v_rndne_f32	exact
+v_fract_f32	exact
+v_rcp_f32	ulp1
+v_rcp_iflag_f32	ulp1
+v_rsq_f32	ulp1
+v_sqrt_f32	ulp1
+v_add_f64	exact

@@ -1,0 +1,654 @@
+// Every event a run can report, one line each (diag.h). The compiler checks each use: an ID not listed here does not
+// build. The host copies this table into each run folder as registry.tsv, so the recorder, the summary and the health
+// gate read meanings and next steps from here and keep no second copy.
+//
+//   EV(symbol, "area.thing", severity, outcome, "what it means", "what to look at next")
+//
+// severity  F  the run ended because of this (a failed run has exactly one)
+//           E  a result the console would not give: a fault, a broken invariant, an output-changing fallback, a
+//              failure we invented and returned to the game (fails the run)
+//           W  correct but degraded or suspicious (listed, never fails the run)
+//           I  milestones, configuration, periodic metrics
+//           D  the in-memory flight recorder only (written into stop.txt when the run stops)
+// outcome   for an event that ends the run, the run's class (README.md, "Outcomes"); "-" for every other event.
+//           "end" is ok or errors (by the E count); "liveness" is ok or hang (by the time since the last frame).
+//
+// Rule for E against W: if what the player sees or what the game computes can differ from the console, it is E.
+
+// ---------------------------------------------------------------- the run itself
+EV(run_start,          "run.start",          I, "-",        "The host started: pid, build and the clock's origin.", "-")
+EV(run_config,         "run.config",         I, "-",        "The host's configuration for this run.", "-")
+EV(run_phase,          "run.phase",          I, "-",        "A start-up milestone, with wall and process CPU time.", "-")
+EV(run_end,            "run.end",            I, "end",      "The run ended as asked: exit 0, a --stop-at reached, quit, window closed.",
+                                                            "-")
+EV(run_time_limit,     "run.time_limit",     I, "liveness", "--timeout was reached; a hang if no frame or progress came in the last 5 s.",
+                                                            "stop.txt: every guest thread's wait and last call names what stalled.")
+EV(run_refused,        "run.refused",        I, "refused",  "The game never started: bad options, cold pipelines, rtx.off, outside the sandbox.",
+                                                            "text= says why; it is a refusal, not a game failure.")
+EV(run_killed,         "run.killed",         F, "killed",   "Killed from outside: SIGKILL, the OOM killer, or the recorder's deadline backstop.",
+                                                            "why= names the killer; for oom, the machine's memory is in the kernel line.")
+EV(diag_count,         "diag.count",         I, "-",        "The exact total of an event site whose later lines were rate-limited.", "-")
+EV(diag_lock_contention, "diag.lock_contention", W, "-",    "A mutex guarded by diag::TimedLockGuard / TL_LOCK_GUARD waited past its contention threshold.",
+                                                            "native/runs timeline <run> --query lock_waits; inspect the lock holder and reduce critical-section duration or lock granularity.")
+
+EV(trace_call,         "trace.call",         D, "-",        "A call of the game's through the run log, in the thread's flight recorder.", "-")
+
+// ---------------------------------------------------------------- outside the host (written by the recorder)
+EV(console_line,       "console.line",       I, "-",        "A stdout/stderr line from the driver, a library or not-yet-migrated host code.",
+                                                            "console.log has every byte as written.")
+EV(console_suspect,    "console.suspect",    W, "-",        "A console line that reads like an error but used no registered event.",
+                                                            "If it is ours, emit a registered event at its source (events.def).")
+EV(kernel_gpu_fault,   "kernel.gpu_fault",   E, "-",        "The kernel reported a GPU fault or reset for this process (NVRM Xid, amdgpu).",
+                                                            "Xid 13/31/43 mean a shader or memory fault: see gpu/ and the shader fault events.")
+EV(kernel_gpu_other,   "kernel.gpu_other",   W, "-",        "The kernel reported a GPU fault during the run for another process.",
+                                                            "Probably not ours; the line names the process.")
+
+// ---------------------------------------------------------------- the launcher (Windows: platform_windows/launch)
+EV(launch_windows_collided, "launch.windows_collided", W, "-", "The host already held part of a fixed address window before it ran (its stack, PEB or a DLL); the launcher ended it and started it again.",
+                                                            "Rare bad luck at most; many mean the host exe was linked with high-entropy ASLR (it needs /DYNAMICBASE /HIGHENTROPYVA:NO).")
+EV(launch_windows_taken, "launch.windows_taken", F, "refused", "Every start within the launcher's restart limit had a fixed address window taken before the host ran.",
+                                                            "text= names the window and what held it; check the host exe's link flags (/HIGHENTROPYVA:NO) and its image base.")
+EV(launch_failed,      "launch.failed",      F, "refused",  "The launcher could not start the host: bad options, an unreadable image, or a Windows call refused.",
+                                                            "text= names the call and its error.")
+EV(launch_child_exit,  "launch.child_exit",  I, "-",        "The host process ended: its exit status as Windows gave it.", "-")
+EV(launch_child_crashed, "launch.child_crashed", E, "-",    "The host process ended with an exception status (an access violation, an illegal instruction, ...).",
+                                                            "The host's own host.fault or game.fault should come before it with frames; alone, the fault came before diag or got past every handler.")
+EV(launch_fast_fail,   "launch.fast_fail",   F, "crash.host", "The host process ended by __fastfail (0xC0000409): no handler in it ran, so this is the only record.",
+                                                            "The run log's last calls name whose code failed (the game's int 0x29 or a check of ours).")
+EV(launch_sandbox_active, "launch.sandbox_active", I, "-",  "The host started inside the offline AppContainer (zero capabilities) and Job object sandbox.", "-")
+EV(launch_sandbox_failed, "launch.sandbox_failed", F, "refused", "The launcher could not configure the offline AppContainer or Job sandbox; the host was not started.",
+                                                            "call= and error= (and path= when an ACL grant failed) name the Windows call that refused.")
+
+// ---------------------------------------------------------------- the host's own stops
+EV(host_fault,         "host.fault",         F, "crash.host", "A fault (SIGSEGV, SIGBUS, SIGILL, SIGFPE) in our code.",
+                                                            "stop.txt: the host frames name the function (addr2line -e build/bin/vkx-host +offset).")
+EV(host_abort,         "host.abort",         F, "crash.host", "SIGABRT in our code: an assertion or std::terminate.",
+                                                            "The console line just before names the assertion; stop.txt has the frames.")
+EV(host_unimplemented, "host.unimplemented", F, "stop",     "The game called an import or interface slot the host does not implement.",
+                                                            "stop.txt names the callee and the game's caller; implement it in the owning component.")
+EV(host_stop,          "host.stop",          F, "stop",     "A host component stopped the run on purpose (an invariant or an input it refuses).",
+                                                            "text= says why; stop.txt has the backtrace.")
+EV(host_cold_pipeline, "host.cold_pipeline", F, "stop",     "The game created a pipeline the prebuild record does not hold.",
+                                                            "Run run.sh --prebuild (or the named prebuild) and start again.")
+EV(host_exit,          "host.exit",          F, "stop",     "A host component ended the process with a non-zero exit code.",
+                                                            "Its own message is the console line just before; stop.txt has the backtrace.")
+EV(host_sigterm,       "host.sigterm",       F, "killed",   "SIGTERM from outside the sandbox: earlyoom, a time limit around run.sh, or a user.",
+                                                            "mem= tells a memory kill (earlyoom) from a time limit.")
+EV(host_minidump,      "host.minidump",      I, "-",        "A small crash minidump (thread stacks, modules, handles) was written to the run folder on stop.", "-")
+EV(host_minidump_failed, "host.minidump_failed", W, "-",    "Writing the crash minidump to the run folder failed.",
+                                                            "step= and os_error= name the failing step (create_file or write_dump); check run folder permissions and disk space.")
+
+// ---------------------------------------------------------------- the game's own failures
+EV(game_fault,         "game.fault",         F, "crash.game", "A fault in game code that no handler of the game took.",
+                                                            "stop.txt: registers and guest frames; native/x inspect <pc>.")
+EV(game_breakpoint,    "game.breakpoint",    F, "crash.game", "The game executed int3 (its failure path) at a site not in game_sites.def.",
+                                                            "native/x inspect <site>; name it in game_sites.def once its meaning is read.")
+EV(game_watchdog,      "game.watchdog",      F, "hang",     "The game's own watchdog ended it: its frame timestamp did not move for 30 s.",
+                                                            "stop.txt 'every other guest thread': the render thread's wait names the stall.")
+EV(game_render_stall,  "game.render_stall",  F, "hang",     "The game's render-stall callback ended it: presents stopped.",
+                                                            "stop.txt: the render thread's wait; gpu/ for an unfinished submit.")
+EV(game_gpu_failure,   "game.gpu_failure",   F, "hang",     "The game hit its GPU-failure int3 after a device-removed result.",
+                                                            "Our device was lost first: gpu/ and the gpu.* events before this.")
+EV(game_rt_pool_assert, "game.rt_pool_assert", F, "crash.game", "A ray-tracing pool request exceeded the pool the game reserved.",
+                                                            "The memory budgets patch and the RT pool size (graphics.dlss-rt-pool-* patches).")
+EV(game_smallblock_corrupt, "game.smallblock_corrupt", F, "crash.game", "sysMemSmallBlockAllocator freelist invariant violated (free_header, double_free, corrupt_head_in_free, alloc_header, or zero_next_offset).",
+                                                            "Inspect run.stack and stop.txt for the offending guest caller.")
+EV(game_terminate,     "game.terminate",     F, "exit.game", "The game called TerminateProcess or fast-fail (0xC0000409: a stack cookie or range check).",
+                                                            "stop.txt: the first game frame is the check that failed.")
+EV(game_abort,         "game.abort",         F, "crash.game", "The game's C runtime called abort or std::terminate.",
+                                                            "stop.txt: the game frames; reason= is the runtime's message.")
+EV(game_exception_unhandled, "game.exception.unhandled", F, "crash.game", "An exception the game raised that no handler of the game took.",
+                                                            "type= (C++) or code= names it; game_frames= starts at the throw; stop.txt has the rest.")
+EV(seh_boundary_exception, "seh.boundary_exception", F, "crash.game", "An unhandled guest exception or fault reached a host GuestFn boundary on Windows and was stopped before unwinding host frames.",
+                                                            "code=, addr=, mod=, off= (and type= for C++ throws) name the exception and site; stop.txt has the summary.")
+EV(seh_unwind_register_failed, "seh.unwind_register_failed", F, "stop", "Registering a manually mapped guest PE image's .pdata unwind table with ntdll failed.",
+                                                            "mod=, base=, entries= and status= (NTSTATUS) say which image failed RtlAddGrowableFunctionTable.")
+EV(seh_watched_call_abandoned, "seh.watched_call_abandoned", W, "-", "An exception or fault crossed one or more watched guest calls on Windows; the first-chance VEH restored their return addresses so ntdll could unwind and abandoned the watches.",
+                                                            "restored=, code= and addr= name the exception that unwound past the watched calls.")
+EV(game_exception_handled, "game.exception.handled", W, "-", "An exception the game raised and caught itself.",
+                                                            "Usually benign; many of one type at one place mean a failing call is retried.")
+EV(game_debug_string,  "game.debug_string",  I, "-",        "Text the game passed to OutputDebugString.", "-")
+EV(game_event,         "game.event",         I, "-",        "A telemetry event the game wrote (XGameEventWrite).", "-")
+EV(net_hc_trace,       "net.hc_trace",       D, "-",        "An HTTP client trace message (area and level), in the flight recorder.", "-")
+EV(net_hc_trace_log,   "net.hc_trace_log",   I, "-",        "Opt-in verbose HTTP client trace line (log_hc_traces).", "-")
+EV(net_offline_refusal, "net.offline_refusal", W, "-",     "The game called a network API; the host has no online mode and returned the offline error.",
+                                                            "subsystem= and api= name the call; detail= the error it got. Expected offline; a flood names a retry loop.")
+EV(game_poll_stall,    "game.poll_stall",    W, "-",        "A game thread has called short sleeps from one call site for over 10 s: it spins on a condition that is not coming.",
+                                                            "site= is the poll: native/x inspect it for what it waits on; a time-limit run ending in one is a hang.")
+EV(game_poll_periodic, "game.poll_periodic", I, "-",        "A game loop that sleeps short by design (game_sites.def), never reported as a poll stall.", "-")
+EV(game_exit,          "game.exit",          F, "exit.game", "The game ended itself with a non-zero exit code.",
+                                                            "game_frames= starts at the game's call; native/x inspect the first frame for the condition.")
+
+// ---------------------------------------------------------------- the host's components
+EV(storage_request_failed, "storage.request_failed", E, "-", "A DirectStorage request failed: the game reads no result and takes its destination as loaded.",
+                                                            "what= and file= name the request; storage's README has the request layout.")
+EV(storage_stuck_wave, "storage.stuck_wave", W, "-",        "A DirectStorage wave has been in flight over 5 s: every load queued behind it waits.",
+                                                            "q=, reqs= and off= name it; stop.txt shows the storage threads' waits.")
+EV(storage_slow_wave,  "storage.slow_wave",  W, "-",        "A DirectStorage wave took longer than its 20 ms threshold.",
+                                                            "Budget, not correctness: io_ms, decode_ms and resolve_ms say where the time went.")
+EV(storage_short_read, "storage.short_read", W, "-",        "An io_uring read returned fewer bytes than its SQE requested before EOF and was resubmitted.",
+                                                            "file=, off=, got= and expected= name the partial read; occasional short reads can occur on huge reads or signals, while bursts point to I/O pressure or filesystem issues.")
+EV(storage_decompress_anomaly, "storage.decompress_anomaly", W, "-", "A DirectStorage compressed payload failed header validation or decompression (zlib/BCPack), or BCPack history failed to load.",
+                                                            "codec=, why= and file= name the anomaly; check storage.request_failed for the accompanying request error.")
+EV(storage_backlog_spike, "storage.backlog_spike", W, "-",  "DirectStorage in-flight request or byte backlog crossed its high-water threshold.",
+                                                            "reqs= and bytes_mib= show current queue pressure; check storage.slow_wave and storage.stuck_wave.")
+EV(storage_ring_failed,  "storage.ring_failed", E, "-",     "The storage read ring (io_uring on Linux, IoRing on Windows) failed to submit or wait: the wave's reads were cancelled and drained, its requests failed, and the ring was recreated.",
+                                                            "op= and os_err= (errno on Linux, Win32 error on Windows) name the failing call; storage.request_failed names the requests.")
+EV(storage_stats,        "storage.stats",       I, "-",     "DirectStorage shutdown summary statistics.", "-")
+
+EV(win32_package_write_refused, "win32.package_write_refused", E, "-", "The game tried to write under the read-only package root; the host refused and returned a failure.",
+                                                            "path= is where; the console's game writes there only if its save or cache path resolved wrong.")
+EV(win32_handle_table_full, "win32.handle_table_full", E, "-", "The Win32 handle table reached its slot ceiling (262,142 handles) and refused allocation.",
+                                                            "Check platform.resource_leak kind=win32_handle; handles are being leaked without CloseHandle.")
+EV(win32_module_load_failed, "win32.module_load_failed", W, "-", "Loading a dynamic PE module via LoadLibrary failed with a loader exception.",
+                                                            "name= and text= report the module and exception reason; verify package paths and imports.")
+EV(win32_thread_policy, "win32.thread_policy", I, "-",      "Resolved Win32 thread priority, console affinity, and 3D V-Cache CCD pinning policy.", "-")
+EV(ucrt_seh_filter,    "ucrt.seh_filter",    W, "-",        "The guest C runtime invoked _seh_filter_exe or _seh_filter_dll; host returned EXCEPTION_CONTINUE_SEARCH.",
+                                                            "fn= and code= name the filter and exception code; unhandled exceptions follow as game.exception.unhandled.")
+EV(loader_detach_anomaly, "loader.detach_anomaly", W, "-",  "PeLoader teardown encountered a process-detach error or ran outside a guest thread gate.",
+                                                            "why= (exception|outside_gate), undelivered= and text= name the detach issue.")
+
+EV(gdk_async_stale,    "gdk.async_stale",    W, "-",        "A GDK async operation has been open over 15 s without its provider completing it.",
+                                                            "name= is the call; a game step waiting on it never advances (stop.txt lists every open one).")
+EV(gdk_error_report,   "gdk.error_report",   W, "-",        "The game or GDK runtime invoked XErrorReport.",
+                                                            "hr= and text= carry the reported HRESULT and message.")
+EV(gdk_gamesave_error, "gdk.gamesave_error", W, "-",        "An XGameSave or persistent local storage operation failed (store lock, directory creation, generation lookup, or durable write/fsync).",
+                                                            "why=, container= and path= name the failed step (why=store_locked: another host or `mod saves` holds the store); os_error= is errno or GetLastError(); check disk space, permissions, or a concurrent host process.")
+EV(gdk_launch_uri,     "gdk.launch_uri",     I, "-",        "The game invoked XLaunchUri (offline no-op, verbose_log).", "-")
+EV(platform_resource_leak, "platform.resource_leak", W, "-", "A host resource's 10 s window low-water mark (FD, Win32 handle, GDK async op, or guest thread) rose for 3+ consecutive windows by at least 64.",
+                                                            "kind= names the leaking resource (fd|win32_handle|gdk_async|thread), low_water= current window minimum, delta= growth over the streak; inspect unclosed handles or leaked threads.")
+EV(platform_vma_pressure, "platform.vma_pressure", W, "-",  "The process VMA count (/proc/self/maps) exceeded 50% of /proc/sys/vm/max_map_count.",
+                                                            "vmas= and max_map_count= show headroom; check for fragmented VirtualAlloc/mmap regions before mmap returns ENOMEM.")
+EV(platform_thread_join_failed, "platform.thread_join_failed", W, "-", "Joining a thread failed (pthread_join or pthread_tryjoin_np; WaitForSingleObject on Windows).",
+                                                            "op= names the call (join|try_join); os_error= carries errno or GetLastError().")
+EV(threads_tls_capacity, "threads.tls_capacity", F, "stop", "Windows: a guest module's static TLS does not fit the TLS reserves the host was built with (too big, aligned past 16 bytes, no free reserve DLL, or the executable is not the host's stub).",
+                                                            "module= and need= name it, reserve= capacity= index= what it was offered; raise the reserve or add a reserve DLL in platform_windows/tls.")
+EV(input_kbm_menu_walk,  "input.kbm_menu_walk", I, "-",     "A menu manager's root or hoverable control count changed on a menu pointer walk.", "-")
+EV(input_kbm_event,      "input.kbm_event",     I, "-",     "Keyboard/mouse input router milestone (first window input event, unclaimed slot claim publish, or first pad sample).", "-")
+EV(input_sdl_failed,     "input.sdl_failed",    W, "-",     "An SDL input operation (relative mouse mode or text input start) failed and will retry.",
+                                                            "op= and text= carry the SDL call and SDL_GetError().")
+EV(metrics_host_rss,   "metrics.host_rss",   I, "-",        "The host process's resident memory (/proc/self/statm), VMA count (/proc/self/maps vs max_map_count), and open FD/handle/async/thread counts, sampled every 5 s.", "-")
+EV(metrics_pipelines,  "metrics.pipelines",  I, "-",        "Pipeline binary store and shader translation counts at run end (compiled=0 and translated=0 for a fully warm run).", "-")
+EV(cpu_workers,        "cpu.workers",        I, "-",        "The host threads vkx sizes from the CPU, once when the pipeline cache starts.",
+                                                            "hw= hardware threads (std::thread), affinity= processors this process may use; boot= and play= pipeline compile workers during loading and play, critical= the reserved compile workers for blocking pipelines; memcpy= copy workers; bg_ccd_cpus= processors of a background CCD for play workers (0 = none). *_auto=1 means sized from hw, 0 from a config or test budget.")
+EV(memory_budgets,     "memory.budgets",     I, "-",        "The game's memory budgets for this run: the card's budget at boot and the streaming page pool.", "-")
+EV(memory_pool_steer,  "memory.pool_steer",  I, "-",        "The game's streaming page pool as vkx sizes it to the card's free video memory: at boot, then when it moves by 64 MiB or more (at most once a second).",
+                                                            "cause= boot, step (regular steering) or oom (an allocation failed); pool_mib= is the new size, boot_mib= and min_mib= the boot and lowest sizes; driver_usage_mib= and driver_budget_mib= are the driver's figures for this process (0 = not sampled), card_mib= what vkx tracks itself. A pool far under boot_mib means fewer sharp textures fit.")
+EV(memory_budget_bind_failed, "memory.budget_bind_failed", W, "-", "Could not bind mem_page_pool_used or all four memory.budgets* patches; live budget steering disabled (static fallback).", "Inspect host_located pattern for mem_page_pool_used and memory.budgets* patch bindings.")
+EV(memory_budgets_zero_pool, "memory.budgets_zero_pool", F, "stop", "The boot VRAM budget left zero bytes for the streaming page pool; stopped before installing an empty pool.", "Check --memory-budgets and the card's reported VRAM budget.")
+EV(config_file_bad,    "config.file_bad",    W, "-",        "<run>/config.json, the configuration the host resolved, could not be read (written by the recorder).",
+                                                            "why= names the problem; the run's real settings are unknown, so outer_env in manifest.json is all there is.")
+EV(metrics_game_memory, "metrics.game_memory", I, "-",      "The game's streaming page pool: budget, bytes placed, peak (read from the game's own counters every 5 s).", "-")
+EV(metrics_gpu_memory, "metrics.gpu_memory", I, "-",      "Host memory every 5 s: HostHeap and ArenaHeap used/free/largest free span, our VRAM against the driver's usage and budget, the new card mappings read in before their first copy (rebar_prefault_*), then this process's RAM, the title memory and the machine's free RAM and swap.",
+                                                            "rss_anon_mib= is the host's, the driver's and the game's CPU heaps; rss_shmem_mib= the guest frames this process touched; title_used_mib= of title_budget_mib= what the game holds. swap_used_mib= over a few hundred MiB with a low ram_available_mib= means the machine is short of RAM. arena_sysmem_mib= is streaming data that spilled from the card to system memory (gfx.vram_fallback). On amdgpu also amd_vram_used_mib=/amd_vram_total_mib= and gtt_used_mib=/gtt_total_mib= (the card, every process, sysfs), evicted_mib= (this process's VRAM the kernel holds elsewhere, DRM fdinfo; evicted_from= field or total_less_resident), gtt_short_mib= and amd_steer= (whether those steer the budget, GFX_AMDGPU_STEER=1). rebar_prefault_faults= and _ms= are the kernel faults taken off the copying threads and their cost; on NVIDIA every mapping counts as _skipped= (mapped at map time).")
+EV(game_page_pool_full, "game.page_pool_full", W, "-",      "The game's streaming page pool has stayed over 97% full for 5 s: placement waits for room.",
+                                                            "Anything waiting on a streamed placement (a movie plane, a texture) stalls until eviction frees room.")
+EV(gfx_vram_squeezed,  "gfx.vram_squeezed",  W, "-",        "The card's budget fell over 1 GiB under what the page pool was sized for at boot: another process holds the card.",
+                                                            "Expect eviction to host memory; budget_mib= and sized_mib= say by how much.")
+EV(memory_fit,         "memory.fit",         I, "-",        "Whether the session's video memory fit: what=short when 10 s of the pool pressed past its floor, driver paging or usage over the budget qualify an episode; a summary each minute and at the end.",
+                                                            "verdict= is for the next start (lower, keep or raise); the launcher's Setup Auto picks a lighter or heavier preset from it.")
+EV(gfx_adaptive_res,   "gfx.adaptive_res",   I, "-",        "Adaptive resolution: the render scale that would hold the GPU's time per frame under the budget (start, a change, a summary each minute and at the end).",
+                                                            "suggest= is the scale for the next run's start; applies=next_run: this run keeps the size it started with.")
+EV(gfx_vram_paged_out, "gfx.vram_paged_out", W, "-",        "Part of the host's VRAM allocation is not resident on the card (paged out by the driver).",
+                                                            "paged_mib= and ledger= give the non-resident size and VRAM ledger breakdown.")
+EV(gfx_gtt_short,      "gfx.gtt_short",      W, "-",        "amdgpu with GFX_AMDGPU_STEER=1: the card's GTT (system memory it maps) is past what vkx keeps free (3 GiB, 4 GiB on GTT of 16 GiB or less, or past 12 GiB used); the budget steering trims as for a page-out.",
+                                                            "short_mib= is how far past; gtt_used_mib= of gtt_total_mib= is every process's, evicted_mib= this process's VRAM the kernel holds elsewhere. 0 ends the episode.")
+EV(gfx_vram_over_budget, "gfx.vram_over_budget", W, "-",    "Effective VRAM usage exceeded the card's reported budget.",
+                                                            "over_mib= and ledger= give the overage and VRAM ledger breakdown.")
+EV(gfx_card_lock,      "gfx.card_lock",      W, "-",        "The Radeon device lock could not be opened (running unserialised) or waited past its threshold.",
+                                                            "why= (open_failed|waited), path= or waited_s= report the lock condition.")
+EV(gfx_udmabuf_refused, "gfx.udmabuf_refused", W, "-",      "Importing guest frame runs through /dev/udmabuf failed or exceeded list_limit.",
+                                                            "why= (list_limit|ioctl_failed), va=, bytes=, runs= and limit=/os_error= describe the refusal.")
+EV(gfx_vram_fallback,  "gfx.vram_fallback",  W, "-",       "A demand slot-2 span fell back to host-visible system memory after exhausting VRAM recovery.",
+                                                            "va=, bytes=, reason=, and vk_result= name the failed device-local placement; the span stays coherent in sysmem until released.")
+EV(gfx_wpool_refused,  "gfx.wpool_refused",  W, "-",       "The card refused the W-pool whole-pool ReBAR allocation for the slot 2 resource heap; falling back.",
+                                                            "bytes= and why= name the size and failure reason.")
+EV(gfx_ae_placeholder_refused, "gfx.ae_placeholder_refused", W, "-", "The card refused the Direct Live ReBAR placeholder allocation for FrameArena Ranges A-E; falling back to coherent host-import.",
+                                                            "bytes= and why= name the size and failure reason.")
+EV(gfx_alloc_refused,  "gfx.alloc_refused",  E, "-",        "A host allocator (HostHeap: Pool 0 and READBACK; ArenaHeap) refused memory it hands to the game or the GPU: the caller got null.",
+                                                            "allocator=, reason=, bytes=, align= name the request; used=, free=, largest_free=, blocks= the allocator's state. GFX_STOP_ON_ALLOC_REFUSED=1 stops here with a full report.")
+EV(gfx_vk_alloc_failed, "gfx.vk_alloc_failed", W, "-", "vkAllocateMemory refused a block (out of VRAM or host memory, or over NVIDIA's single-allocation ceiling); the caller falls back or reports its own failure.",
+                                                            "class=, type=, bytes=, vk_result=, why= name it; card_bytes= and heap_bytes= say how full the card was. A following gfx.alloc_refused or gpu.resource_failed is what the game saw.")
+EV(gfx_forked_child_vk, "gfx.forked_child_vk", F, "stop", "A forked child process invoked a Vulkan memory allocation, import, image creation, or free on the parent's VkDevice (corrupts NVIDIA RM state in the parent).",
+                                                            "op=, child_pid=, owner_pid=, class=, bytes= name the offending call; allocate/close in the parent before fork()/run_child().")
+EV(gfx_host_import_refused, "gfx.host_import_refused", E, "-", "The driver refused a host-pointer import (VK_EXT_external_memory_host) or its pointer query.",
+                                                            "site=, step=, vk_result=, type=, va=, bytes= name it; committed_rw=0: part of the range was not committed read-write then (NVIDIA WDDM then refuses every later import of that type).")
+EV(gfx_host_import_poisoned, "gfx.host_import_poisoned", E, "-", "A memory type earlier host-pointer imports took refused one: the device no longer imports that type (NVIDIA WDDM 617.42 after an import of uncommitted or protected pages).",
+                                                            "The gfx.host_import_refused events up to this one: the first names the import that poisoned the device.")
+EV(gfx_vram_oom_recovery, "gfx.vram_oom_recovery", W, "-",  "A VRAM allocation entered OOM recovery or exhausted recovery before stopping.",
+                                                            "what=, outcome=, bytes=, vk_result=, idle=, pending_free_mib=, vram_blocks=, and card/usage/budget give the card state.")
+// ---------------------------------------------------------------- gfx/memory anomalies & coherence verifier (Diag-3)
+EV(mem_retire_queue_high_water, "mem.retire_queue_high_water", W, "-",
+   "LockFreeRetireQueue reached >=50% capacity (32768/65536) before draining; overflow stops the run.",
+   "depth=, cap=, peak=; check flush cadence or long state_mu stalls.")
+EV(mem_dead_pool_ring_dropped,  "mem.dead_pool_ring_dropped",  W, "-",
+   "PoolFreeRing dropped dead-pool provenance records while full.",
+   "dropped=, cap=; reclaimed DDR5 may lag.")
+EV(mem_range_c_shadow_mismatch, "mem.range_c_shadow_mismatch", E, "-",
+   "Checking-mode read-time spot-check detected a divergence between Range C WB shadow and live WC BAR1.",
+   "va=, slot=, bytes=, shadow_w0=, live_w0= name the diverging descriptor slot; check for an unhooked Range C descriptor writer.")
+EV(mem_range_c_mutated_post_close, "mem.range_c_mutated_post_close", E, "-",
+   "Checking-mode submit-time verifier detected a post-Close mutation to an immutable Range C descriptor slot.",
+   "va=, kind=, expected=, live= identify the mutated Range C slot; transient Range C tables must remain immutable between List::Close and Execute.")
+EV(mem_frame_arena_prefix_mismatch, "mem.frame_arena_prefix_mismatch", E, "-",
+   "Checking-mode spot-check detected a byte divergence between live guest Range A prefix memfd and the GPU VRAM twin.",
+   "va=, bytes=, off=, guest=, twin=, and op= identify the first differing byte; a Range A descriptor writer missed note_descriptor_write_lockfree.")
+EV(mem_frame_arena_suffix_mismatch, "mem.frame_arena_suffix_mismatch", E, "-",
+   "Checking-mode submit-time spot-check detected a byte divergence between live guest Range E suffix memfd and the GPU VRAM twin.",
+   "region=, va=, bytes=, off=, guest=, twin=, op=, pso=, and stage= identify the first differing byte and consumer; a Range E suffix writer missed its commit hook.")
+EV(mem_watch_hit, "mem.watch_hit", I, "-",
+   "Targeted memory watchpoint (GFX_MEM_WATCH) observed a commit, GPU bind, unmap, ring rotation, or guest-vs-twin mismatch overlapping a watched guest VA.",
+   "kind= (commit|bind|unmap|ring_rotate|mismatch), va=, bytes=, hash= (FNV-1a of up to 64B + first 16B hex), queue=, serial=, rec=, op=, pso=, and caller= identify the operation.")
+EV(mem_frame_arena_suffix_gpu_write, "mem.frame_arena_suffix_gpu_write", E, "-",
+   "Checking-mode verifier detected a GPU write operation or shader UAV overlapping the GPU-read-only FrameArena Range E suffix.",
+   "va=, bytes=, op=, pso=, and stage= identify the violating GPU write; Range E suffix twin_map assumes strictly GPU-RO access (excluding the whole C+D+E raw UAV at 0x141e8684c).")
+EV(mem_frame_arena_ring_hazard, "mem.frame_arena_ring_hazard", E, "-",
+   "Checking-mode ring-wrap verifier detected a FrameArena Range D/E ring or Sub390 MeshArena bank rotation/commit colliding with an in-flight GPU reader.",
+   "ring=, ring_id=, slot=, queue=, reader_serial=, completed=, va=, bytes=, and caller= name the colliding ring slot and lagging queue; rot_gen=/reader_gen=/reader_cur_slot= show the reader was queued while this slot was current (a reuse race: the frame the title waited for is still reading).")
+EV(mem_frame_arena_ring_cross_read, "mem.frame_arena_ring_cross_read", W, "-",
+   "Checking-mode ring verifier: the title rotated a FrameArena ring into a slot that the next frame still reads (a descriptor into the previous frame's slot). The title waits only for the frame that owned the slot, so this is its own cross-frame read; a slow GPU makes it overlap the slot's new writes.",
+   "Same fields as mem.frame_arena_ring_hazard; reader_cur_slot= is the slot that was current when the reader was queued (not slot=), and reader_gen= is one rotation before rot_gen=.")
+EV(mem_frame_arena_fixed_hazard, "mem.frame_arena_fixed_hazard", E, "-",
+   "Checking-mode verifier detected a non-ring FrameArena Range E suffix commit overwriting a fixed span while a GPU reader was still in flight.",
+   "slot=, span_va=, span_bytes=, queue=, reader_serial=, completed=, va=, bytes=, and caller= name the colliding reader span and lagging queue.")
+EV(mem_slot2_free_in_flight, "mem.slot2_free_in_flight", E, "-",
+   "Checking-mode Slot 2 verifier detected a demand-backed Slot 2 free whose VA span still had a queued or in-flight GPU reader or writer.",
+   "va=, bytes=, overlap_va=, overlap_bytes=, queue=, reader_serial=, completed=, and caller= identify the freed span and colliding GPU access.")
+EV(mem_invariant_violation,     "mem.invariant_violation",     E, "-",
+   "Runtime memory invariant failed (punch-on-live, PTE drift, op2 binding, cover, slab pool, dead-pool epoch).",
+   "inv=, va=, f=, detail=; enable GFX_MEM_WATCH to trace the failing VA range.")
+EV(mem_gpu_virtual_subpage,     "mem.gpu_virtual_subpage",     E, "-",
+   "Checking mode detected a GPU address resolving into a streaming-arena page marked CPU-only (op=1, bit 63 == 0) in mem_arena_page_table.",
+   "caller=, va=, bytes=, page=, pte=; a slot-77 client violated the subpage_virtual_* CPU-only invariant.")
+EV(mem_cpu_map_unclosed,        "mem.cpu_map_unclosed",        W, "-",
+   "A non-read-only grcTexture_MapCpu stayed open across frames in checking mode without a matching stream.cpu_map_unmap.",
+   "caller=, va=, age_frames=, active= name the mapping caller; inspect whether it writes CPU-mapped memory without calling sub_144e8abe0.")
+EV(mem_cpu_map_arena_unbound,   "mem.cpu_map_arena_unbound",   W, "-",
+   "Could not bind mem_arena_size; stream.cpu_map_{unmap,track} hooks remain active with streaming-arena filtering failed open.",
+   "symbol= and reason= name the failed locator; inspect native/mods/located/mem_arena_size.toml on this game build.")
+EV(mem_frame_arena_layout,      "mem.frame_arena_layout",      I, "-",
+   "FrameArena region tier placement or Range E suffix backing configured.", "-")
+EV(mem_address_view_fill,       "mem.address_view_fill",       I, "-",
+   "Opt-in address-view fill trace (log_address_views): frame index, offset, bytes, and span count.", "-")
+EV(mem_write_guard_fault,       "mem.write_guard_fault",       W, "-",
+   "Checking-mode write-guard observed a CPU read or write fault on a guarded memory range.",
+   "access= (read|write), va=, pool=, writer= and text= identify the faulting access and guest site.")
+EV(mem_slot2_heap,              "mem.slot2_heap",              I, "-",
+   "Slot-2 GPU resource heap size resolved above stock.", "-")
+// ---------------------------------------------------------------- host::mem (mem/xmem.cpp): XMem windows and the frame file
+EV(xmem_os_refused,    "xmem.os_refused",    F, "stop",     "The OS refused a change host::mem made to the XMem windows or the frame file: guest memory would not be what the game was told.",
+                                                            "op= names the change (map_frames, release, virtual_protect, write_guard, zero_freed_frames, claim_window, create_frame_file); os_error= is errno or GetLastError().")
+EV(xmem_commit_refused, "xmem.commit_refused", E, "-",      "The OS refused to commit frames host::mem handed out (Windows commit limit): the allocation failed as out of memory.",
+                                                            "frames= and at= name the run; the system's commit limit (RAM + pagefile) is exhausted.")
+EV(xmem_alloc_refused,  "xmem.alloc_refused",  E, "-",      "host::mem refused a guest memory allocation (title/tools budget or VA window exhausted): the game received null or 0.",
+                                                            "op=, why=, bytes=, caller=, used_mib= and budget_mib= name the refused allocation.")
+EV(xmem_map_refused,    "xmem.map_refused",    E, "-",      "host::mem refused a physical-page mapping (invalid VA/frame or concurrent change during writable admission).",
+                                                            "op=, why=, va=, count= and caller= name the refused mapping.")
+EV(xmem_slow_vm,        "xmem.slow_vm",        W, "-",      "A single host::mem OS VM mapping or release call exceeded its latency threshold while holding host::mem's write lock.",
+                                                            "op=, va=, pages=, ms= and whole_run= name the slow VM call; check Windows view/VAD pressure or kernel VM contention.")
+EV(gpu_compile_wait,   "gpu.compile_wait",   W, "-",        "A pipeline compile waited for the machine-wide compile lock (heavy.lock).",
+                                                            "Another job holds the lock; holders= names it. A game run should not share the card with sweeps.")
+EV(gpu_compile_lock,   "gpu.compile_lock",   I, "-",        "Machine-wide heavy compile lock acquired for the game or released with compile duration and RSS growth.", "-")
+EV(audio_xaudio2_notimpl, "audio.xaudio2_notimpl", I, "-",  "Game called XAudio2Create (XAudio2_9.dll!#1); host returned E_NOTIMPL so Bink falls back to custom sound callbacks.", "-")
+EV(audio_late_period,  "audio.late_period",  W, "-",        "The game's audio thread answered a period signal later than one period.",
+                                                            "Audio may glitch; resp_ms= is how late. Many in a row mean the audio thread is starved of CPU.")
+EV(audio_underrun,     "audio.underrun",     W, "-",        "The sound device pulled more than was queued: silence was inserted.",
+                                                            "short_frames= is the gap; check audio.late_period around it.")
+EV(audio_ring_dropout, "audio.ring_dropout", W, "-",        "A period found the game's mixer ring dry for a channel the game had been writing.",
+                                                            "The game's mixer fell behind; audible as a click.")
+EV(audio_slow_hw_command, "audio.slow_hw_command", W, "-", "An audio-hardware command (XMA enable / output ack) held the game's calling thread over 2 ms; the console's APU decodes asynchronously.",
+                                                            "kind= and ms= say which and how long; many in a burst starve the game's mixer (audio.ring_dropout).")
+EV(audio_underrun_burst, "audio.underrun_burst", W, "-",    "Multiple audio underruns or XMA APU decode stalls occurred within a 1 s burst window.",
+                                                            "kind= (underrun|xma_stall), count= in window and window_ms= identify sustained audio starvation.")
+EV(audio_xma_decode_error, "audio.xma_decode_error", W, "-", "The XMA2 hardware-voice decoder failed to initialize or rejected a packet, leaving the voice ring dry.",
+                                                            "why= (init_failed|send_packet|receive_frame), ctx=, rc= and pkt= name the failing voice.")
+EV(audio_nonfinite_samples, "audio.nonfinite_samples", W, "-", "The game mixer wrote NaN or Inf PCM samples that the host zeroed before output.",
+                                                            "count= and period= name the corrupted mix period.")
+
+// ---------------------------------------------------------------- the GPU
+EV(gpu_stop, "gpu.stop", F, "stop", "The graphics layer stopped on an unsupported operation or invariant.", "Inspect the graphics reason and caller in stop.txt.")
+EV(buffer_unowned_address, "buffer.unowned_address", F, "stop",
+   "A GPU access referenced an address span not owned by a single storage object.",
+   "Inspect access=, va=, bytes=, caller=, and why= in stop.txt.")
+EV(gpu_sw_bvh_fallback_under_elision, "gpu.sw_bvh_fallback_under_elision", F, "stop",
+   "A translated shader still emits software BVH intersection or guest TLAS-header loads while native Vulkan ray tracing is active.",
+   "Inspect stage=, prog_hash=, prog_id=, bvh_intersect=, and tlas_header_load=; fix pass_rayquery.")
+EV(gpu_rt_unsupported_op, "gpu.rt_unsupported_op", F, "stop",
+   "An XboxBvhBuilder ray-tracing operation could not be lowered natively to Vulkan acceleration structures.",
+   "Inspect op=, reason=, callee=, caller=, dest=, src=, flags=, postbuild=, and mode=; add native RtManager support for this op.")
+EV(gpu_depth_uav_unsupported, "gpu.depth_uav_unsupported", F, "stop",
+   "A compute dispatch bound a depth-stencil storage (UAV) view outside the supported one-way tiled-lighting shaders (#24560/#24561) or failed native depth-copy/upscale lowering.",
+   "Inspect hash=, pso=, dxgi=, vk_format=, aspect=, mips=, layers=, indirect=, and reason=; lower the shader natively or verify #24560/#24561 invariants.")
+EV(gpu_rt_invariant_violation, "gpu.rt_invariant_violation", E, "-",
+   "Checking-mode RtManager structural invariant failed (refit topology mismatch, dangling BLAS reference, non-finite instance transform, or evicted/live BLAS overlap violation).",
+   "kind= (refit_topology_mismatch|dangling_blas_ref|nonfinite_transform|evicted_blas_in_tlas), va= and detail= name the offending AS or instance.")
+EV(gpu_device_lost, "gpu.device_lost", F, "hang", "Vulkan reported device loss.", "gpu/device-fault.txt: inspect fault addresses, queue breadcrumbs and resource history.")
+EV(gpu_indirect_arg_violation, "gpu.indirect_arg_violation", E, "-",
+   "The indirect-argument sentinel (GFX_INDIRECT_SENTINEL=1) found an ExecuteIndirect record the card would have run past the device's group-count limits or the sentinel's work cap (why=), and clamped it to zero work (without it the card runs for seconds and the driver resets the device); or a count word above maxCount (why=count_over_max, record=-1), which the API caps.",
+   "rec= and op= are the consumer's recording and breadcrumb operation; serial= the batch at whose retirement the report was read (serial_exact=0: an earlier batch's, the consumer's batch had finished on the card by then). words= are what the producer wrote at arg_va; writer= (same_list|earlier_list|later_list|none), writer_cs and writer_op name the dispatch whose buffer UAV last covered it. With GFX_CAPTURE_DIR and GFX_CAPTURE_PACKET_TRIGGER, capture=armed saves the writer's next executions as packets (a packet whose manifest recording/list_op equal a later event's writer_rec/writer_op is that failing execution): run native/host/gfx/tools/triage_packet.py <packet> --arg-va <arg_va> on them.")
+EV(gpu_indirect_sentinel_overrun, "gpu.indirect_sentinel_overrun", E, "-",
+   "The indirect-argument sentinel's report ring wrapped before the host read it: lost= clamped records have no gpu.indirect_arg_violation event.",
+   "Violations are frequent: read the surviving gpu.indirect_arg_violation events and their writers.")
+EV(gpu_null_table_push, "gpu.null_table_push", W, "-", "RTX 30/40 probe: a table-block push address was 0 and the zero span was pushed instead.", "blocks= names the blocks; pso= and stage= name the program that was bound.")
+EV(gpu_stall, "gpu.stall", E, "-", "A GPU wait exceeded its watchdog limit.", "gpu/stall.txt: inspect the queue and the oldest unfinished command.")
+EV(gpu_vk_error, "gpu.vulkan_error", E, "-", "A Vulkan operation failed.", "Check the operation, queue and VkResult against nearby validation events.")
+EV(metrics_sampler, "metrics.sampler", I, "-", "The CPU sampler's samples so far and its cost: handler time over the CPU time it sampled; the drain thread's CPU time, context switches recorded and lost.", "-")
+EV(cpu_sched_unavailable, "cpu.sched_unavailable", W, "-", "Exact context-switch records (perf_event_open, context_switch) could not be opened: no sched channel, no exact off-CPU time in gfx.hitch.",
+                                                            "what= and errno= say which part; per-thread switch records need perf_event_paranoid <= 2, switch-out stacks <= 1, and perf_event_mlock_kb room.")
+EV(cpu_sched_lost, "cpu.sched_lost", W, "-", "Context-switch records were lost: a thread's perf ring filled before the drain thread read it.",
+                                                            "thread= is the first that lost some; total= is the run's count so far.")
+EV(cpu_perf_map, "cpu.perf_map", I, "-", "A perf map of the guest modules' functions was written (VKX_PERF_MAP=1), so perf report names game code.", "-")
+EV(gfx_hitch, "gfx.hitch", W, "-", "A frame came over 1.5 cadences after the one before: a visible stutter.",
+                                                            "waits= are the presenting thread's (native/x inspect the @site); running_ms is time not waiting; gpu/hitches.tsv has every span that overlapped.")
+EV(gfx_hitch_dropped, "gfx.hitch_dropped", W, "-", "The asynchronous hitch reporter queue overflowed and dropped oldest pending hitch reports.",
+                                                            "dropped= is how many were discarded since the last notice; total= is the run's count so far.")
+EV(gpu_frame_dropped, "gpu.frame_dropped", W, "-", "The presentation surface changed before the frame could be displayed.", "Check swapchain recreation and the next present.")
+EV(gpu_hdr_pq_to_sdr, "gpu.hdr_pq_to_sdr", W, "-", "The game presented HDR10 ST2084 PQ output to a non-HDR10 (SDR) swapchain: visuals will look washed out without transfer conversion.", "Monitor left HDR mid-run or the surface lacks VK_COLOR_SPACE_HDR10_ST2084_EXT; re-enable HDR or restart in SDR.")
+EV(gpu_native_display_mismatch, "gpu.native_display_mismatch", W, "-", "The swapchain pixel size diverged from the boot-patched native display resolution (e.g., after window resize or HiDPI scale change); frames are scaled or letterboxed to fit.", "patched= and swapchain= name both pixel sizes; restore the window to the patched size or restart for 1:1 native presentation.")
+EV(gpu_device, "gpu.device", I, "-", "The card in use: name, PCI ids, driver, and the memory heaps vkx relies on.",
+                                                            "driver= is the driver's own version string; vram_mib= is the device-local heap; bar_mib= is the heap of the DEVICE_LOCAL|HOST_VISIBLE type (full Resizable BAR when it matches vram_mib=, 256 MiB without it).")
+EV(gpu_init_failed, "gpu.init_failed", E, "-", "Graphics initialization failed or could not honor the requested configuration.", "Inspect the component, required feature and driver.")
+EV(gpu_resource_failed, "gpu.resource_failed", E, "-", "The graphics layer could not create a requested resource.", "Inspect the resource type, size and calling site.")
+EV(gpu_dlss_failed, "gpu.dlss_failed", E, "-", "A requested DLSS operation failed or could not run.", "Inspect the NGX operation, feature and driver.")
+EV(gpu_dlss_status, "gpu.dlss_status", I, "-", "DLSS runtime milestone (Ray Reconstruction capability/live status or console RT denoiser tuning).", "-")
+EV(gpu_dlss_rr_fallback, "gpu.dlss_rr_fallback", W, "-",
+   "DLSS Ray Reconstruction was active but fell back to linear blit or DLSS SR on a frame (e.g. missing or undersized RR G-buffer capture).",
+   "fallback= (blit|blit_skipped|sr), reason= (capture_missing|capture_undersized|rr_not_created|capture_image_null), frame=, render=, target=, capture=; expected on 2D/menu frames, otherwise trace pass 0x4b RR G-buffer capture.")
+EV(gpu_dlss_fg_skipped, "gpu.dlss_fg_skipped", W, "-",
+   "DLSS Frame Generation was active but skipped interpolation on a presented frame and reset FG history.",
+   "reason= (no_meta|unsupported_format|no_bundle|bb_mismatch|subrect_mismatch|missing_depth_mv|window_hidden|swapchain_recreate), frame=, target=, subrect=; expected on 2D/loading frames or window resize, otherwise trace FG depth/MV capture.")
+EV(gpu_dlss_fg_hudless_dropped, "gpu.dlss_fg_hudless_dropped", W, "-",
+   "DLSS Frame Generation HUD-less capture was enabled but could not be bound on an evaluated FG frame; FG ran without pHudless.",
+   "reason= (not_captured|letterbox_border|src_rect_mismatch|extent_mismatch|format_mismatch), frame=, hudless=, target=; trace pass 0xb2 HUD-less capture rect/format/ordering.")
+EV(gpu_feature_not_running, "gpu.feature_not_running", W, "-",
+   "A card feature the user turned on (DLSS SR/RR/FG/NR, Reflex) had chances from the game's own calls but never ran, or ran on under 90% of them (gfx/feature_check.h; W until the thresholds are confirmed on live runs).",
+   "feature= (dlss_sr|dlss_rr|dlss_fg|dlss_nr|reflex), reason= (never_ran|low_share), eligible=, ran=, share=, world=; the stop report's feature, dlss and reflex lines and the feature's W events (gpu.dlss_rr_fallback, gpu.dlss_fg_skipped, gpu.reflex_unavailable) say which frames fell back and why.")
+EV(gpu_reflex_unavailable, "gpu.reflex_unavailable", W, "-",
+   "NVIDIA Reflex low-latency mode was requested (LowLatencyMode != Off) but could not be activated on this device or swapchain.",
+   "reason= (missing_low_latency2|missing_present_id|missing_present_id_feature|ext_not_enabled|null_device|missing_device_procs|missing_ops|sleep_semaphore_failed|set_sleep_mode_failed), mode= (on|boost); verify VK_NV_low_latency2 (specVersion >= 2), VK_KHR_present_id(2), and non-headless swapchain.")
+EV(gpu_dlss_hook_stale, "gpu.dlss_hook_stale", W, "-",
+   "DLSS hook invariant checker detected a missing, stale, dropped, or never-captured DLSS hook (RR G-buffer, RR pre-transparency, or FG HUD-less) when DLSS evaluated.",
+   "hook= (rr_gbuffer|rr_pre_transp|fg_hudless), reason= (missing|stale_frame|never_captured|drop_*), frame=, [capture_frame=, age=, evals=]; expected on menu/cutscene transitions, otherwise inspect the pass hook in player_hooks.cpp.")
+EV(gpu_dlss_hook_anomaly, "gpu.dlss_hook_anomaly", E, "-",
+   "DLSS hook invariant checker detected invalid DLSS hook or evaluation parameters (non-finite jitter/MV/camera/HDR values, degenerate camera basis, out-of-range HDR params, or buffer dimension mismatch).",
+   "hook= (rr_capture|sr_eval|rr_eval|fg_hudless|fg_eval), kind= (nonfinite|dim_mismatch|bad_camera|out_of_range), frame=, detail=; trace the offending hook or FFX dispatch parameter.")
+EV(gpu_present_info, "gpu.present_info", I, "-",
+   "Presentation milestone (PNG screenshot saved, Blackwell hardware Flip Metering activated, or window surface capabilities reported).",
+   "For what=surface, hdr10=1 means the surface advertises HDR10 ST2084, not that HDR output is active. X11 or XWayland surfaces (driver=x11) commonly offer no HDR10.")
+EV(gpu_present_metering_rejected, "gpu.present_metering_rejected", W, "-", "The display driver rejected VK_NV_present_metering (non-zero presentConfigFeedback); hardware Flip Metering was disabled and pacing fell back to software targetTime.", "batch=, feedback=, and code= report the rejected batch size and driver feedback bits.")
+EV(gpu_interface_plane, "gpu.interface_plane", I, "-",
+   "The title presents its interface on a plane of its own (PresentX's second plane, preset_overrides.h) and vkx lays it over the picture: said for each new size, format or placement.",
+   "size=, format=, colour_space=, src= (the plane's rectangle), dst= (where it goes on the target), target=.")
+EV(gpu_interface_plane_skipped, "gpu.interface_plane_skipped", E, "-",
+   "The interface plane could not be laid over the picture, so the frame shows no interface (start screen, menus, HUD): said once per reason.",
+   "reason= (uninitialized|empty_destination|not_sampled|no_view|no_unorm_view|pipeline|target_view), format=, usage=, text=; no_unorm_view: cannot read the encoded values of an sRGB image.")
+EV(gpu_degraded, "gpu.degraded", W, "-", "A graphics feature fell back to a slower or less precise host path.", "Inspect the fallback type and driver capabilities.")
+EV(gpu_rt_local_shadow_unpack_failed, "gpu.rt_local_shadow_unpack_failed", W, "-",
+   "The host RT local shadowmask 6-bit-to-8-bit unpack compute pass failed to resolve or dispatch.",
+   "Inspect reason= and view/pipeline creation logs; RT local shadow penumbra tiles will read raw 6-bit packed data.")
+EV(gpu_pipeline_restore, "gpu.pipeline_restore", W, "-", "A cached graphics pipeline could not be restored.", "Inspect the pipeline key and fallback build.")
+EV(gpu_continue_past, "gpu.continue_past", E, "-", "A diagnostic run continued past a graphics correctness failure.", "Inspect the pipeline or alias that the run continued past.")
+EV(gpu_validation, "gpu.validation", E, "-", "The Vulkan validation layer reported an error.", "Inspect the VUID and the first validation message for that rule.")
+EV(gpu_query_truncated, "gpu.query_truncated", W, "-", "An active guest occlusion or pipeline-statistics query was ended early before its matching EndQuery (nested BeginQuery of the same VkQueryType or command-buffer segment split).", "reason= (nested_begin|split_segment), type= (occlusion|pipeline_stats), index=; the game's one known nesting (CDeferredLighting_DrawOcclusionQueries' discarded outer bracket) is removed by patch graphics.drop-outer-occlusion-bracket, so any occurrence is new: find the guest BeginQuery pair and whether the game reads the outer query's result.")
+EV(gpu_vk_syncval, "gpu.vk_syncval", E, "-", "Vulkan Synchronization Validation detected a resource access hazard (missing or insufficient barrier).", "Inspect vuid= and text= for the conflicting operations, stages, accesses, and resource; fix the barrier or queue ordering.")
+EV(gpu_shader_fault, "gpu.shader.fault", E, "-", "A shader access missed the address table and used a sink.", "Trace prog and addr to the guest mapping or descriptor.")
+EV(gpu_shader_loop, "gpu.shader.loop_trip", E, "-", "A translated shader exhausted the loop guard.", "Inspect the loop at offset in prog and its step inputs.")
+EV(gpu_sampler_unwritten, "gpu.sampler_unwritten", E, "-", "A shader sampled an unwritten sampler descriptor.", "Inspect the sampler table and stride at offset in prog.")
+EV(gpu_fault_overrun, "gpu.fault_overrun", E, "-", "The shader fault ring wrapped before all records were read.", "lost is the number of records without attribution. Inspect the surviving shader faults.")
+EV(gpu_null_address_view, "gpu.null_address_view", I, "-", "An address view with a zero guest VA became a null descriptor: the game's placeholder for a texture still streaming in (sub_14501f1a0 zeroes its address first; inferred), as on the console.", "-")
+EV(gpu_metrics_unavailable, "gpu.metrics_unavailable", W, "-", "GPU frame timing could not be collected.", "Inspect the timestamp operation and VkResult.")
+EV(gpu_timeline, "gpu.timeline", I, "-", "The GPU timeline's totals at device shutdown: bracketed submissions, stamps and spans, submissions that found no free stamp slot, stamps not available at retire, calibrations, ledger rows and late spans.", "-")
+EV(gpu_bracket_slots_full, "gpu.bracket_slots_full", W, "-", "A submission found no free bracket slot: its GPU time is not bracketed, and the ledger counts the gap before the queue's next bracketed submission as unknown (gpu_coverage_pct).", "Many stamps in flight: compare the in-flight submissions with GpuTimeline::kSlots.")
+EV(gpu_profile_config, "gpu.profile_config", W, "-", "A GPU profiling setting was not honoured: a retired GFX_FRAME_PROFILE_* variable (the timeline replaced that profiler), or an unreadable GFX_GPU_OP_SHADERS file.", "var= names it and use= its replacement (gfx/README.md, GPU timeline).")
+EV(gfx_audit_config, "gfx.audit_config", W, "-", "An opt-in graphics auditor setting was invalid or missing its output directory; that audit feature was disabled.", "Check GFX_DUMP_TEXTURES_*, GFX_DUMP_FRAMES_*, and GFX_AUDIT_*.")
+EV(gfx_audit_anomaly, "gfx.audit_anomaly", W, "-", "The opt-in graphics auditor flagged a texture, mip-streaming, descriptor, or backbuffer health anomaly.", "Inspect kind= and the frame/VA fields in events.log or textures_f<N>.tsv.")
+EV(gfx_audit_dump, "gfx.audit_dump", I, "-", "The opt-in graphics auditor wrote a texture state dump (textures_f<N>.tsv).", "-")
+EV(gfx_capture_burst, "gfx.capture_burst", I, "-", "Interactive F9 bug-capture burst armed for consecutive backbuffer and intermediate-pass frames.", "-")
+EV(gfx_diag_barriers, "gfx.diag_barriers", I, "-", "Interactive F10 diagnostic conservative-barriers mode toggled (ALL_COMMANDS full barriers).", "-")
+EV(gfx_window_input, "gfx.window_input", I, "-", "The window's keyboard reaching vkx: its first key, focus changes, each F9 and what became of it.", "-")
+EV(gfx_window_state, "gfx.window_state", I, "-",
+   "The window SDL gave vkx: once at creation (what=created: SDL version, video driver, fullscreen asked and granted, its screen and mode) and at each change that decides what reaches the screen (hidden or shown, fullscreen entered or left, another screen).",
+   "hidden=1 makes vkx release swapchain images instead of presenting them (gpu.present_skipped). fullscreen_wait_ms= and wait= say how long vkx waited for the compositor's fullscreen size and whether it came.")
+EV(gpu_swapchain, "gpu.swapchain", I, "-",
+   "A swapchain was created: its size, format, colour space, present mode and image count, with the window's pixel size and flags at that moment.",
+   "The line's n= (from the second on) counts the swapchains of the run. A size that differs from window_px= or a size change on every line points at resize churn.")
+EV(gpu_present_skipped, "gpu.present_skipped", W, "-",
+   "vkx stopped handing accepted frames to the display (state=start) or handed them over again (state=end, skipped= frames in between). The frame counters keep counting these frames.",
+   "reason=hidden_window: SDL reported the window hidden, minimized or occluded (flags= at the start). reason=untransferable: the picture's format or colour space does not fit the swapchain (gpu.frame_dropped present_mismatch).")
+EV(gpu_present_picture, "gpu.present_picture", I, "-",
+   "A sparse sample (8x8 texels) of the picture vkx hands to the display, after vkx's own overlay: about once a second, written for the first samples, then at powers of two and whenever it turns black or lit.",
+   "lit= counts samples whose colour is not black. lit=0 with presents running means the frames themselves are black (the title drew nothing visible), not that the display dropped them; lit>0 with a black screen points at presentation (see gpu.present_skipped, gpu.swapchain, gfx.window_state).")
+EV(gpu_texture_mip_stall, "gpu.texture_mip_stall", W, "-",
+   "A streamed texture's mip-residency upgrade stayed unresolved past the stall threshold (default 120 presents).",
+   "va=, img=, resident_rank=, requested_rank=, cap_rank=, unresolved_presents= name the stalled texture; inspect slot-70 streaming / DirectStorage queues.")
+EV(gpu_detile_mismatch, "gpu.detile_mismatch", E, "-",
+   "Checking-mode sampled GPU-vs-CPU texture detile spot-check detected a byte mismatch between GPU detile output and CPU XG reference detile.",
+   "img=, va=, mip=, slice=, fmt=, dims=, diff_off=, got=, want= name the diverging subresource and first differing byte; inspect detile.comp, page tables, or snapshot ordering.")
+EV(gpu_render_sanity_anomaly, "gpu.render_sanity_anomaly", E, "-",
+   "Checking-mode render sanity sentinel detected non-finite (NaN/Inf) pixels in a presented render target or DLSS input.",
+   "kind=nan_inf, target=color|dlss_color|dlss_depth|dlss_mv, frame=, fmt=, w=, h=, pixels=, nan=, inf=, nan_ch=, inf_ch=; inspect recent shader/translator passes or barriers.")
+EV(gpu_render_sanity_warning, "gpu.render_sanity_warning", W, "-",
+   "Checking-mode render sanity sentinel detected a degenerate or suspicious frame or DLSS input (uniform/constant frame, all-magenta output, flat depth, or exploding motion vectors).",
+   "kind=constant_frame|all_magenta|flat_depth|exploding_mv, target=color|dlss_depth|dlss_mv, frame=, fmt=, w=, h=; verify whether a loading/menu transition or a broken pass/seam caused it.")
+EV(gpu_frame_fence_peer_inflight, "gpu.frame_fence_peer_inflight", W, "-",
+   "Checking mode detected a peer lane with older queued, parked, or GPU-in-flight work when lane 0 published a PresentX frame fence (overlap telemetry).",
+   "frame_fence=, retired_exec_frame=, peer_lane=, peer_queue=, state=parked|inflight, peer_exec_frame=, peer_serial=, completed=, and rec_id= identify the overlapping peer submission.")
+EV(metrics_frames, "metrics.frames", I, "-", "Presented real frames and mean CPU and GPU present intervals.", "-")
+EV(gfx_anti_lag, "gfx.anti_lag", I, "-", "vkx's own low-latency pacer for queue 0 (q0_pacer.h) was chosen: on, or off and why.",
+   "pacer=vkx state=off why=no_gpu_timeline: the GPU timeline cannot stamp on this device, so nothing is paced; gpu.device type=amd_anti_lag names the pacer chosen.")
+EV(metrics_anti_lag, "metrics.anti_lag", I, "-", "Queue 0's numbers for low-latency pacing every 5 s (on AMD cards and whenever vkx's pacer runs): busy time and smallest submit-to-start delay per frame, and the sleep at the simulation's start.",
+   "With pacer=vkx in a GPU-bound scene, q0_submit_to_start_ms= falls to a small part of a frame (the law keeps about 2.5x its 1 ms slack queued) with the frame time unchanged; with pacer=driver or none it shows how far q0 runs behind its submitter.")
+// GPU hardware counters (GFX_NVPERF, gfx/vk_nvperf.h): every failure leaves the run going without counters.
+EV(gpu_nvperf, "gpu.nvperf", I, "-", "Nsight Perf hardware counters: the session started (mode, metrics, interval), or its totals at the end.", "-")
+EV(gpu_nvperf_unavailable, "gpu.nvperf_unavailable", W, "-", "GFX_NVPERF asked for hardware counters but the Nsight Perf library is not there (or this build has no SDK).",
+                                                            "Point GFX_NVPERF_DIR at the folder holding libnvperf_grfx_host.so (local/third-party/nsight-perf-sdk/NvPerf/lib/x64); why=not_built: configure with the SDK under local/third-party.")
+EV(gpu_nvperf_permission, "gpu.nvperf_permission", W, "-", "The driver refused GPU performance counters to a non-admin process (ERR_NVGPUCTRPERM).",
+                                                            "RmProfilingAdminOnly in /proc/driver/nvidia/params must read 0: reboot so NVreg_RestrictProfilingToAdminUsers=0 applies (or run as root).")
+EV(gpu_nvperf_unsupported, "gpu.nvperf_unsupported", W, "-", "The Vulkan device cannot give Nsight Perf counters (not NVIDIA, or a GPU or mode the SDK does not support).",
+                                                            "what= names the check that failed; GFX_VK_DEVICE picks the device; GFX_NVPERF=range selects one queue automatically unless vk_queues was explicitly overridden (--exp vk_queues=1 / GFX_VK_QUEUES=1).")
+EV(gpu_nvperf_failed, "gpu.nvperf_failed", W, "-", "An Nsight Perf call failed (op= and status=): no counters from here on.",
+                                                            "An unknown metric or a metric set over one pass (periodic) is a configuration error: check GFX_NVPERF_METRICS against NvPerf/doc/metrics; <run>/gpu/nvperf/nvperf.log has the SDK's own messages.")
+EV(gpu_nvperf_lost, "gpu.nvperf_lost", W, "-", "Hardware counter samples were lost: the GPU record buffer overflowed, or samples came before any GPU clock calibration.",
+                                                            "why=overflow: the decoder fell behind (restarts=; raise GFX_NVPERF_INTERVAL_US or trim GFX_NVPERF_METRICS); why=no_gpu_clock: nothing called tl::gpu_calib (lost= is exact).")
+EV(gpu_detile_region_end_pad, "gpu.detile_region_end_pad", W, "-", "A paged detile texture clamped to its region end (range_limit < bytes_from_mip(first_mip), e.g. a slice-major cubemap placeholder near region end) padded trailing out-of-region page-table slots with the zero page.",
+                                                                   "va=, guest_bytes=, need_bytes=, range_end=, pages=, required_pages=, first_mip=, placeholder=, slices=.")
+EV(gpu_bindless_stale_release, "gpu.bindless_stale_release", E, "-", "Checking mode detected a freed bindless descriptor handle still live in a registered guest descriptor heap from an unexpected non-Unmap eviction source.",
+                                                                     "h=, dest=, img=, va=, bytes=, fm=, src=, and frame= name the stale handle and eviction source; trace why the guest heap was not overwritten before eviction.")
+EV(gpu_bindless_stale_release_unmap, "gpu.bindless_stale_release_unmap", W, "-", "Checking mode detected a freed bindless descriptor handle still live in a registered guest descriptor heap after src=Unmap (benign deferred-delete lag: sub_144fafe10 / grcDevice_PreparePresent frees/unmaps memory before calling gfxDescriptorHeap_FreePersistent 0x144fb0580 in its 8-frame deferred-delete ring).",
+                                                                                 "h=, dest=, img=, va=, bytes=, fm=, src=Unmap, and frame= name the stale handle; expected unless shaders sample the unmapped texture before deferred descriptor release.")
+EV(gpu_bindless_base_mapped_evict, "gpu.bindless_base_mapped_evict", E, "-", "Checking mode detected an unmap evicting a texture while its base page remained mapped.",
+                                                                             "img=, va=, bytes=, fm=, unmap_va=, unmap_bytes=, base_frame=, and frame= name the eviction; inspect unmap/evict ordering.")
+EV(gpu_bindless_thrash, "gpu.bindless_thrash", W, "-", "Checking mode detected a slot-70 texture evicted and recreated at the same VA within the thrash window without an intervening guest free.",
+                                                       "va=, old_fm=, new_fm=, src=, evict_frame=, now_frame=, and free_gen= name the thrashing texture.")
+EV(gpu_bindless_quarantine_drain, "gpu.bindless_quarantine_drain", W, "-", "Bindless descriptor quarantine drained GPU-retired slots early under heap/partition pressure to prevent exhaustion.",
+                                                                           "pool= (image|ssbo|utexel|stexel|ubo), reclaimed=, live=, capacity=, quarantine=, and completed= report the drain; only slots with after_serial <= completed_serial were reclaimed.")
+EV(gpu_buffer_desc_seqlock_exhausted, "gpu.buffer_desc_seqlock_exhausted", W, "-", "Buffer descriptor seqlock exhausted retries under concurrent unmap churn and failed closed to a null V# descriptor.",
+                                                                                  "dest=, va=, and bytes= name the buffer view that failed closed; inspect concurrent unmap storms if unexpected zeroed reads correlate.")
+EV(gpu_native_slot_view_missing, "gpu.native_slot_view_missing", W, "-", "A buffer, CBV, root view or heap-words descriptor of the native binding ABI got no heap view (partition full, unaligned, split span): its native index is 0, the null descriptor.",
+                                                                                  "what= names the slot kind, va= and bytes= the view; a native-v1 shader reads zeros there. Check the gpu.shutdown_stats kind=native_slots peaks against capacity.")
+EV(gpu_bindless_check, "gpu.bindless_check", I, "-", "Bindless eviction detector initialized or emitted shutdown summary.", "-")
+EV(gpu_card_written_unmap, "gpu.card_written_unmap", W, "-", "Guest called Unmap on a card-written texture.",
+                                                            "va=, written= and caller= identify the texture and caller.")
+EV(gpu_runtime_invariant, "gpu.runtime_invariant", E, "-", "Checking-mode runtime GPU invariant detector flagged a violation.",
+                                                            "kind= and text= describe the violated invariant.")
+EV(gpu_depth_storage, "gpu.depth_storage", I, "-", "A pipeline accessed a depth/stencil image through its depth storage twin view.", "-")
+EV(gpu_format_list_miss, "gpu.format_list_miss", W, "-", "A placed image's VkImageFormatList lacked a requested view format, forcing fallback.",
+                                                            "src_dxgi=, src_vk=, dst_dxgi=, dst_vk=, flags=, w= and h= identify the missing format compatibility.")
+EV(gpu_slow_unmap_batch, "gpu.slow_unmap_batch", W, "-", "An unmap invalidation batch exceeded 2 ms.",
+                                                            "total_ms=, ranges=, coalesced= and subsystem timings identify the bottleneck.")
+EV(gpu_shutdown_stats, "gpu.shutdown_stats", I, "-", "Graphics subsystem shutdown statistics (RtManager, native buffers, or texture map waits).", "-")
+EV(gfx_pgo_witness_io, "gfx.pgo_witness_io", W, "-", "Reading or merging a PGO specialization witness file failed.",
+                                                            "op= (read|merge) and path= name the witness file.")
+EV(gfx_capture_config, "gfx.capture_config", W, "-", "An opt-in frame capture setting was invalid or its output files could not be opened; capture was disabled.",
+                                                            "var=/why= and text=/path= name the failing frame capture option or path.")
+EV(gfx_capture_status, "gfx.capture_status", I, "-", "Opt-in frame capture configured, armed, or triggered by time window.", "-")
+EV(gfx_vram_census_write_failed, "gfx.vram_census_write_failed", W, "-", "Writing the opt-in placed VRAM census report failed.",
+                                                            "path= and text= name the destination file and failure reason.")
+EV(gpu_bvh_announce, "gpu.bvh_announce", I, "-", "Opt-in XboxBvhBuilder announced memory range trace.", "-")
+EV(gpu_bvh_check, "gpu.bvh_check", I, "-", "Checking-mode XboxBvhBuilder TLAS diagnostic sample.", "-")
+EV(gpu_bvh_anomaly, "gpu.bvh_anomaly", W, "-", "XboxBvhBuilder hook observed a bad CPU instance, meshlet IB probe failure, unknown postbuild info, missing compact size, or missing PrebuildInfo export.",
+                                                            "kind= and accompanying addresses/text identify the BVH anomaly.")
+EV(gpu_bvh_capture, "gpu.bvh_capture", I, "-", "Opt-in XboxBvhBuilder capture stream opened or closed with totals.", "-")
+EV(gpu_bvh_capture_failed, "gpu.bvh_capture_failed", W, "-", "Opt-in XboxBvhBuilder capture stream failed to open its output file.",
+                                                            "path= names the target capture file.")
+EV(gfx_pipeline_worker_exception, "gfx.pipeline_worker_exception", E, "-",
+   "A background pipeline prepare worker caught an exception while building a shader pipeline; waiting callers were woken so the caller can retry or report it.",
+   "worker=, id=, and why= name the worker pool, pipeline identity, and caught exception.")
+EV(gfx_pipeline_capture_failed, "gfx.pipeline_capture_failed", W, "-",
+   "Recording pipeline descriptions for prebuild stopped after a file error.",
+   "phase= (open|append) and path= identify the failed operation; check permissions and free space for the state cache.")
+EV(gfx_compute_cold_dispatch, "gfx.compute_cold_dispatch", W, "-",
+   "A compute program had to compile or restore on a recording thread after the boot drain completed.",
+   "kind= (compile|restore), hash=, id=, action= (promoted|in_flight|stolen|inline|restore), and dur_us= identify the program and stall; a warm live run should show zero.")
+EV(gfx_graphics_pso_miss, "gfx.graphics_pso_miss", W, "-",
+   "A graphics PSO missed the precompile or prewarm corpus after boot drain completed (Device11 slot 55 state-diff derivation or slot 86 creation).",
+   "slot= (55|86), kind= (derive_refused|compile|restore|link), state_key=, vs=, ps=, gs=, pr_miss=, fs_miss=, captured=, scheduled=, id=, and caller= identify the precompile-corpus gap; captured into pipelines.capture, gpl_used*.bin, and gpl_post_boot_psos.bin for ahead-of-play prewarm on subsequent runs.")
+EV(gfx_boot_compute_drain, "gfx.boot_compute_drain", I, "-",
+   "The boot shader-group drain finished waiting for host compute compiles into the pipeline binary store and transitioned the pipeline scheduler to play budget.", "-")
+EV(gfx_boot_play_fallback, "gfx.boot_play_fallback", W, "-",
+   "The pipeline scheduler switched from boot to play budget on present because the boot shader-group drain hook did not run before gameplay.",
+   "reason= (first_present_no_hook|first_main_present_hook_missed), frame=, boot_workers=, and play_workers= identify why the fallback fired.")
+EV(gfx_boot_compute_drain_failed, "gfx.boot_compute_drain_failed", F, "stop",
+   "The boot compute drain stopped making progress or hit an unexpected worker failure while compiling the game's compute programs into the store.",
+   "reason= (timeout|compile_failed|stopped|no_device), outstanding=, in_flight=, queued=, failed=, elapsed_ms=, first_hash=, first_id=, and why= name what could not complete.")
+EV(shipped_root_signature_failed, "shipped.root_signature_failed", E, "-",
+   "Shipped pipeline fill could not decode or create a stage's PRIV root signature; the stage failed instead of building with a null root.",
+   "stage=, kind=, name=, hash=, and why= identify the failing container or partner; check PRIV decoding and device slot 16.")
+EV(shipped_unhandled_stage_slot, "shipped.unhandled_stage_slot", W, "-",
+   "Shipped pipeline cache named a graphics shader stage in slots 3-6 (ES/HS/LS, or FS with a stage blob) that the shipped fill does not build.",
+   "slot=, stage=, records=, and with_blob= count the affected cache records; inspect v2.d3d12PipelineCache.")
+EV(shipped_fill_error, "shipped.fill_error", E, "-",
+   "Shipped pipeline fill or its worker supervisor encountered a fatal I/O, process, timeout-record, or graphics startup error.",
+   "why= and accompanying fields (stage=, path=, pid=, sig=, os_error=) identify the failed shipped-fill step.")
+EV(shipped_pgo_error, "shipped.pgo_error", E, "-",
+   "Offline --prebuild-pgo failed to read inputs, lacked a binary store, or failed to build a specialized shader variant.",
+   "why= and path=/stage=/hash=/text= identify the failing PGO prebuild input or shader.")
+EV(shipped_pgo_warning, "shipped.pgo_warning", W, "-",
+   "Offline --prebuild-pgo could not load captured fragment pipeline state; fragment witnesses will be skipped.",
+   "text= gives the capture read error.")
+EV(app_game_event_log, "app.game_event_log", I, "-",
+   "Game-event observation line emitted when no host run-log sink is attached.", "-")
+EV(video_intro_skipped, "video.intro_skipped", I, "-",
+   "NATIV64_SKIP_INTRO is on: the first movie (the intro) was put on its last frame after its first frame was decoded",
+   "None: unset NATIV64_SKIP_INTRO to watch the intro movie.")
+EV(video_invalid_record, "video.invalid_record", W, "-",
+   "Video event adapter ignored an invalid Bink frame-buffer record.",
+   "why=, total_frames= and frame_num= describe the rejected record.")
+EV(video_hooks_unavailable, "video.hooks_unavailable", W, "-",
+   "One or more Bink2Scarlett exports were not found; cached CPU plane decode was disabled.",
+   "Check the exported Bink2Scarlett.dll symbols in the package.")
+// GPU registries (host/gfx/rt_registry.h, host/gfx/textures/texture_registry.h, shared mismatch recorder
+// host/gfx/registry_mismatches.h). Both use E for mismatches (pass criterion = 0) and I for summaries/notes.
+EV(gpu_rt_registry_mismatch, "gpu.rt_registry_mismatch", E, "-",
+   "RT-pool registry cross-check detected a mismatch between RAGE's pool declarations and host observations.",
+   "kind= (untracked_rt_pool_image|untracked_placed_alias_image|alias_asymmetric|alias_live_overlap|lifetime_violation|unattributed_raw_va) and detail= name the first offender.")
+EV(gpu_rt_registry_info, "gpu.rt_registry_info", I, "-",
+   "RT-pool registry notable observation (e.g. a raw-VA reference attributed to a pooled texture).", "-")
+EV(gpu_rt_pool_grow,  "gpu.rt_pool_grow",  W, "-",
+   "A render-target group needed more of the RT pool than the game reserved at boot; the reserved page count grew (refused= when it could not, and the game's int3 followed).",
+   "asked_mib= is the group; a refusal beyond_reserve means the 8 GiB reserve itself was too small, game_array that the RT pool expand rules were not placed.")
+EV(gpu_rt_pool_alias_hazard, "gpu.rt_pool_alias_hazard", F, "stop",
+   "Checking-mode pooled-target verifier detected a read of a pooled target whose planned memory was overwritten by a peer.",
+   "reader=, writer=, reader_interval=, writer_interval=, pass=, queue=, op=, declared_alias= name the conflicting targets and pass.")
+EV(gpu_rt_pool_unplanned_access, "gpu.rt_pool_unplanned_access", F, "stop",
+   "A committed RT-pool address resolved to neither a base-address pooled image nor a registered pooled buffer.",
+   "va=, bytes=, op=, detail= identify the unexpected pool access; never falls back to mirror pages or guest bytes.")
+EV(gpu_rt_pool_decommit_inflight, "gpu.rt_pool_decommit_inflight", F, "stop",
+   "gfxRtPools_DecommitAll was entered while GPU work was still in flight on at least one queue.",
+   "grcDevice_ProcessRtPoolSuspend (0x142473560) only retires the direct present ring (grcGpuSubmit_RetireAllFrames 0x140126880), not all lanes.")
+EV(gpu_tex_registry_mismatch, "gpu.tex_registry_mismatch", E, "-",
+   "Observe-only streamed texture registry cross-check detected a missed hook path or state disagreement with RAGE / slot-70 / DirectStorage.",
+   "kind= (untracked_view|unregistered_publish|storage_untagged_ttpf|storage_untagged_streamed_page|storage_unknown_tag|desc|rank|va|lifetime|double_destroy|unknown_destroy|slot_overwritten|leaked_at_shutdown), addr=, caller=, detail_a=, detail_b= name the first offender; inspect stop.txt 'texture registry' line.")
+EV(gpu_tex_registry_summary, "gpu.tex_registry_summary", I, "-",
+   "Observe-only streamed texture registry shutdown summary: live/peak/created/destroyed counts, tagged storage reads, views, and mismatch total.", "-")
+EV(gpu_streamed_tex_alloc_failed, "gpu.streamed_tex_alloc_failed", E, "-",
+   "StreamedTextureManager failed to allocate a staging, detile, command-buffer, image, or sparse tile resource.",
+   "stage=, tex=, mip=, bytes=/tiles= name the failed allocation; affected mips are not marked resident.")
+EV(gpu_streamed_tex_unregistered_read, "gpu.streamed_tex_unregistered_read", E, "-",
+   "A tagged DirectStorage read arrived for a grcTexture* that was never registered (neither live nor detached).",
+   "tex=, layout=, group=.. name the tag; indicates a missed texture-creation hook.")
+EV(gpu_streamed_tex_publish_unresident, "gpu.streamed_tex_publish_unresident", E, "-",
+   "Slot-70 Publish covered mips on a streamed texture that are neither resident nor queued in a pending upload batch.",
+   "tex=, min_mip=, req_mask=, resident=, pending= identify the missing mips.")
+EV(gpu_texture_readback_fallback, "gpu.texture_readback_fallback", W, "-",
+   "A raw-backing gfxTextureReadback handoff could not resolve its source image or waited on an unsubmitted command list.",
+   "kind= (closed_list|image_not_found|wait_unsubmitted), rb=, res=, va=, bytes=, caller= identify the skipped readback.")
+EV(gpu_texture_commit_invalid_resource, "gpu.texture_commit_invalid_resource", W, "-",
+   "A texture-commit observation hook read a non-null d3d_resource pointer from guest grcTexture+0x20 that is not a live host XsResource; ignored safely and fell back to guest memory_va/raw_bytes.",
+   "tex=, d3d_resource=, mem=, bind= and flags= identify the guest texture and unrecognized pointer.")
+EV(gpu_sync_fallback, "gpu.sync_fallback", W, "-",
+   "A slot 71/72/74 sync or marker operation missed registered guest sync/marker tables and fell back to the legacy GPU/host-poll path.",
+   "op= (slot71_write_dword|slot72_write_qword|slot74_wait), va=, val=/datum= identify the unregistered cell; verify guest sync global registration or add the new cell table.")
+
+// ---------------------------------------------------------------- the timeline and the per-present ledger (timeline.h)
+EV(timeline_config, "timeline.config", I, "-", "The timeline's mode, channels and ring size for this run.", "-")
+EV(timeline_bad_config, "timeline.bad_config", W, "-", "A VKX_TIMELINE* variable could not be read; its default was used.",
+                                                            "var= names it; diag/timeline.h lists what each takes.")
+EV(timeline_dump, "timeline.dump", I, "-", "A timeline file was written: a tail dump (gfx.hitch, a stop, the run's end) or the stream at its end.", "-")
+EV(timeline_dumps, "timeline.dumps", I, "-", "The run's tail dumps at its end: written, bytes against the budget, and requests not written (below the stutter rule, rate-limited, over budget).", "-")
+EV(timeline_overrun, "timeline.overrun", W, "-", "The stream lost records: a thread's ring wrapped before the writer drained it.",
+                                                            "lost= is exact (total= the run's so far); raise VKX_TIMELINE_RING or narrow VKX_TIMELINE.")
+EV(timeline_write_failed, "timeline.write_failed", W, "-", "A timeline or ledger file, or the writer thread, could not be created or written.",
+                                                            "file= and os_error= (errno or GetLastError()) say which; that evidence is missing from the run.")
+EV(perf_column_late, "perf.column_late", W, "-", "A ledger column was registered after perf/frames.tsv's header was written (or past the limit): its values are dropped.",
+                                                            "column= and why= name it; register it at component init or in a static initializer, before the first present.")
+EV(perf_ledger, "perf.ledger", I, "-", "The per-present ledger's totals: rows in perf/frames.tsv and how many lack their GPU half.", "-")
+EV(perf_busy_frame, "perf.busy_frame", I, "-", "The first busy frame (the world's first; frame= numbers it as perf/frames.tsv does): what busy+N segments count from.", "-")
+EV(perf_phases, "perf.phases", I, "-", "The game frame phases' totals (game_phases.h): frame-trace records read, validated (main- or render-driven), rejected by reason, order violations, host tags joined.", "-")
+EV(perf_phases_off, "perf.phases_off", W, "-", "The game's frame-trace ring is disabled (gfx_frame_trace_enabled 0x1475dedc0 is 0): every row's g_phase_ok is 0.",
+                                                            "frame= says from when; gfxFrameTrace_Init 0x145b3a070 sets it at device creation (areas/graphics/frame-trace-ring.md).")
+EV(perf_phase_record, "perf.phase_record", W, "-", "A present's frame-trace record could not be validated: its g_* columns are NA and g_phase_ok 0.",
+                                                            "why=: id_mismatch (record +0x00 is not the present record's frame id), token_mismatch (+0x08 holds another token than PresentX's; token_in_record= says which record holds it; a 0 is accepted), driver_mode (+0x24 neither 0 nor 1), torn (rewritten while read), no_present (PresentX's tag missing).")
+EV(perf_phase_order, "perf.phase_order", W, "-", "A frame-trace record's stamps break the order the reading of the ring expects, or one is missing (a=0 or b=0).",
+                                                            "why= names the pair (pNN = record offset 0xNN); areas/graphics/frame-trace-ring.md gives the expected order and its evidence.")
+
+// ---------------------------------------------------------------- blocking GPU-fence wait (gfx/fence_wait.h)
+EV(gfx_fence_wake_missed, "gfx.fence_wake_missed", W, "-", "A blocking GPU-fence wait timed out, yet the fence word had already reached the target value (a writer bypassed FenceWakeTable::publish_deferred / publish_and_wake).",
+                                                            "word=, target=, observed=, timeout_us=, missed= identify the fence address and stall; route the writer through FenceWakeTable.")
+
+// ---------------------------------------------------------------- context keys
+// Fixed-size values set by their owner and read by every event and every stop ("crash keys"; async-signal-safe).
+//   KEY(symbol, "name", "what it holds")
+KEY(frame,             "frame",              "The number of the frame presented last (the f column of events.log).")
+KEY(last_present_us,   "last_present_us",    "Run time of the last present, in microseconds.")
+KEY(last_progress_us,  "last_progress_us",   "Run time of the game's last new call (first call of an import or a file it opened).")
+KEY(gpu_submit_seq,    "gpu_submit_seq",     "The last GPU submission sequence number.")
+KEY(poll_site,         "poll_site",          "The call site of the longest unexplained poll still going (game.poll_stall), else unset.")
+KEY(poll_since_us,     "poll_since_us",      "Run time the longest unexplained poll still going began.")
+KEY(gpu_done_seq,      "gpu_done_seq",       "The last GPU submission known complete.")
+// ---------------------------------------------------------------- start-up, cache-gate and stop-report facts as data
+// What the run log and stop.txt say in sentences, as fields a script or a test can read.
+EV(loader_bindings, "loader.bindings", I, "-", "Import and DLL counts for the main executable.", "-")
+EV(mods_patch_applied, "mods.patch_applied", I, "-", "A named patch was written to its loaded module.", "-")
+EV(mods_patch_jump, "mods.patch_jump", I, "-", "A host patch resolved its jump site and resume address.", "-")
+EV(mods_refused, "mods.refused", I, "-", "Why the mod session or one of its patches was refused (beside run.refused): reason= and the patch or module.", "-")
+EV(script_patch_applied, "script.patch_applied", I, "-", "A named host .zscript bytecode patch was applied to a loaded scrProgram.", "-")
+EV(script_patch_failed, "script.patch_failed", E, "-", "A host .zscript bytecode patch failed to parse or bind to its target scrProgram.", "Inspect program_id=, patch=, and why=; verify offline with zscript_disasm.py verify.")
+EV(image_check, "image.check", I, "-", "Read-only image sections were hashed or compared.", "-")
+EV(image_changed, "image.changed", W, "-", "A read-only image section differs from its file or from its bytes at load, and no named code patch wrote it.",
+                                             "module=, section= and offset= name the first byte that differs: native/x inspect it; an undeclared patch or a stray host write.")
+EV(input_script_action, "input.script_action", I, "-", "A scripted press fired or an idle rule armed.", "-")
+EV(input_keyboard_config, "input.keyboard_config", I, "-", "The resolved keyboard and mouse input settings.", "-")
+EV(stream_observations, "stream.observations", I, "-", "Observed streaming hook counts at the stop.", "-")
+EV(storage_bcpack_table, "storage.bcpack_table", I, "-", "Size and digest of a BCPack history table offered to storage.", "-")
+EV(storage_bcpack_config, "storage.bcpack_config", I, "-", "The BCPack table set handed to storage.", "-")
+EV(storage_bcpack_refused, "storage.bcpack_refused", I, "-", "The BCPack history tables given with --bcpack-tables do not load (beside run.refused).", "-")
+EV(cache_lock_failed, "cache.lock_failed", I, "-", "The state folder's cache lock could not be taken (os_error= carries errno or GetLastError()), so nothing in the cache was touched (beside run.refused).", "-")
+EV(run_report_timeout, "run.report_timeout", W, "-", "The watchdog's stop report did not finish in its own time limit: it blocked on a lock the stalled run holds.",
+                                                    "stop.txt is cut short; the headline and the totals are still written. The thread holding the lock is the one to look at.")
+EV(run_stack, "run.stack", I, "-", "Frames and unwind source in the stop report.", "-")
+EV(sandbox_probe, "sandbox.probe", I, "-", "Result of an explicit sandbox probe.", "-")
+EV(loader_stop_import, "loader.stop_import", I, "-", "An unresolved import bound to a stop stub and its owning component.", "-")
+EV(cache_gate, "cache.gate", I, "-", "Decision and counts at a pipeline gate.", "-")
+EV(cache_unbuilt, "cache.unbuilt", I, "-", "Summary of pipelines missing from a matching boot record (count, first few, and cache_unbuilt.tsv in the run folder).", "-")
+EV(cache_shipped_list, "cache.shipped_list", I, "-", "Pipeline and stage counts in the shipped archive.", "-")
+EV(cache_shipped_fill, "cache.shipped_fill", I, "-", "Build and store counts from a shipped fill.", "-")
+EV(cache_seeded, "cache.seeded", I, "-", "The runtime cache was seeded from the boot snapshot.", "-")
+EV(mods_patch_unbound, "mods.patch_unbound", I, "-", "An optional host patch did not bind to the executable.", "-")
+EV(mods_script_started, "mods.script_started", I, "-", "A mod's Luau script was loaded into the host runtime lane.", "-")
+EV(mods_script_reloaded, "mods.script_reloaded", I, "-", "Luau mod scripts were hot-reloaded from disk into a fresh runtime lane.", "-")
+EV(mods_script_log, "mods.script_log", I, "-", "A log, warning, or error emitted by a running Luau mod script.", "-")
+EV(run_registers, "run.registers", I, "-", "Argument registers at the requested stop.", "-")
+EV(run_call_counts, "run.call_counts", I, "-", "Number of slots and calls recorded at the stop.", "-")
+EV(run_memory, "run.memory", I, "-", "Guest memory usage and virtual memory configuration at the requested stop.", "-")
+EV(shader_translation_refused, "shader.translation_refused", I, "-", "Summary of translator program refusals in this run (count, first few, and translation_refused.tsv in the run folder).", "-")

@@ -1,0 +1,3 @@
+name	id	args	ret	convert	params	doc
+character	726ffb7950d1eb82	-	i	-	-	Hash of the name of the character in control
+partner_character	d619914e19aa62dd	-	i	-	-	Hash of the name of the partner character

@@ -1,0 +1,20 @@
+#version 450
+// f32 pairs to f16 with a 16-bit float conversion (OpFConvert) under SignedZeroInfNanPreserve 16, the translator's
+// round to nearest where PackHalf2x16 rounds toward zero (see tests/f16_rtz_device_test.cpp). Words [n, 2n): the pair
+// (w[i], w[n - 1 - i]) converted, packed low half first.
+#extension GL_EXT_shader_explicit_arithmetic_types_float16 : require
+#extension GL_EXT_spirv_intrinsics : require
+spirv_execution_mode(4461, 16); // SignedZeroInfNanPreserve 16, as the translator declares it
+layout(local_size_x = 64) in;
+// Restrict (21) only carries the mode's capability (SignedZeroInfNanPreserve, 4466) and extension into the module.
+spirv_decorate(extensions = ["SPV_KHR_float_controls"], capabilities = [4466], 21)
+layout(std430, set = 0, binding = 0) buffer Words { uint w[]; };
+layout(push_constant) uniform Push { uint n; float k; };
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= n)
+        return;
+    vec2 v = vec2(uintBitsToFloat(w[i]), uintBitsToFloat(w[n - 1u - i])) * k;
+    w[n + i] = packFloat2x16(f16vec2(v));
+}

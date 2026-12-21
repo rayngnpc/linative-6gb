@@ -1,0 +1,35 @@
+[package]
+name = "nativ64-loader"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "Native PE32+ loader for nativ64: maps an image, relocates it and resolves its imports"
+publish = false
+
+[dependencies]
+nativ64 = { path = "../nativ64" }
+nativ64-gpu = { path = "../nativ64-gpu" }
+libc = "0.2"
+# The title's hook sets, cheats, XMA decoder and DSP; a runner linking it is GPL-3.0-or-later.
+nativ64-title = { path = "../nativ64-title", optional = true }
+# The Vulkan renderer (vkx-native's archive, VKX_NATIVE_LIB_DIR); the runner needs it.
+nativ64-vkx = { path = "../nativ64-vkx", optional = true }
+# The Lua script engine; only with the feature `scripting`.
+nativ64-script = { path = "../nativ64-script", optional = true }
+
+[features]
+default = ["scripting"]
+# Lua scripting: pulls in the script engine crate (mlua with vendored Lua 5.4). On by default;
+# `--no-default-features --features vkx` builds a runner without Lua.
+scripting = ["dep:nativ64-script", "nativ64-title?/scripting"]
+# The runner's engine: vkx, with the title's hook sets beside it. Off for the loader's own tests,
+# which need no vkx archive.
+vkx = ["dep:nativ64-vkx", "dep:nativ64-title"]
+# The owned add-ons list for the store (NATIV64_VKX_OWNED_DURABLES).
+owner-durables = ["vkx", "nativ64-title/owner-durables"]
+
+[[bin]]
+name = "nativ64-run"
+path = "src/bin/nativ64-run.rs"
+required-features = ["vkx"]

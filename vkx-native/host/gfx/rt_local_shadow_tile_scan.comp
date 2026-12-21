@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Sub-pass 1 of tile-driven RT local shadow unpack + secondary hair/non-BVH shadow composite.
+//
+// Scans the primary RT tile map (`u_prim_tilemap`, BankedFormat2ATargets[idx], read-only so next-frame
+// temporal history t373 is never modified) alongside the denoised secondary hair/contact tile map
+// (`u_sec_tilemap`, DenoiseFormat2ATarget, updated in-place to the composited tile map bound to t231).
+// The worklist index is also the destination slot for sub-pass 2 (`rt_local_shadow_resolve.comp`).
+// Primary source indices can span the whole banked atlas and need not be unique.
+layout(local_size_x = 16, local_size_y = 16, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform utexture2D u_prim_tilemap;
+layout(set = 0, binding = 1, r32ui) uniform uimage2D u_sec_tilemap;
+layout(set = 0, binding = 2) buffer Counters {
+    uint dispatch_x;
+    uint dispatch_y;
+    uint dispatch_z;
+}
+counters;
+layout(set = 0, binding = 3) writeonly buffer Worklist {
+    uvec4 items[];
+}
+worklist;
+
+layout(push_constant) uniform TileScanPush {
+    uint tile_w;
+    uint tile_h;
+    uint max_slots;
+}
+pc;
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.tile_w || gid.y >= pc.tile_h)
+        return;
+
+    uint p = texelFetch(u_prim_tilemap, ivec2(gid), 0).r;
+    if (p == 0xffffffffu) {
+        imageStore(u_sec_tilemap, ivec2(gid), uvec4(0xffffffffu, 0u, 0u, 0u));
+        return;
+    }
+
+    uint s = imageLoad(u_sec_tilemap, ivec2(gid)).r;
+    if (s == 0xffffffffu)
+        s = 255u;
+
+    uint out_hdr;
+    if (p == 0u || s == 0u) {
+        out_hdr = 0u;
+    } else if (p < 256u && s < 256u) {
+        out_hdr = min(p, s);
+    } else {
+        uint wi = atomicAdd(counters.dispatch_x, 1u);
+        if (wi < pc.max_slots) {
+            uint p_slot = p >= 256u ? p - 256u : 0xffffffffu;
+            worklist.items[wi] = uvec4(p_slot, min(p, 255u), s, wi);
+            out_hdr = 256u + wi;
+        } else {
+            // No in-range index can be reissued: the counter is already at or above capacity.
+            // Keep the indirect dispatch legal and retain only the uniform shadow contributions.
+            atomicMin(counters.dispatch_x, pc.max_slots);
+            out_hdr = min(min(p, s), 255u);
+        }
+    }
+    imageStore(u_sec_tilemap, ivec2(gid), uvec4(out_hdr, 0u, 0u, 0u));
+}

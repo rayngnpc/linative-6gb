@@ -1,0 +1,67 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Sub-pass 2 of tile-driven RT local shadow unpack + secondary hair/non-BVH shadow composite.
+//
+// Dispatched indirectly over active 8x8 tiles emitted by `rt_local_shadow_tile_scan.comp`:
+// unpacks primary 6-bit sqrt(shadow) from `BankedFormat3ETargets[idx]` (read-only, preserving
+// next-frame temporal history t374), composites `min(primary_8bit, secondary_hair_8bit)` against
+// `RtResolveTarget` (8-bit linear denoised hair/contact shadows), and writes 8-bit linear shadow
+// (0..255) into `TraceResolveFormat3ETarget` (bound to t232 for all 240 TL_PS_* shaders).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform utexture2D u_prim_atlas;
+layout(set = 0, binding = 1) uniform utexture2D u_sec_atlas;
+layout(set = 0, binding = 2, r8ui) uniform writeonly uimage2D u_dst_atlas;
+layout(set = 0, binding = 3) readonly buffer Worklist {
+    uvec4 items[];
+}
+worklist;
+
+layout(push_constant) uniform ResolvePush {
+    uint prim_pitch;
+    uint sec_pitch;
+    uint dst_pitch;
+    uint dst_w;
+    uint dst_h;
+    uint max_slots;
+}
+pc;
+
+ivec2 slot_origin(uint slot, uint pitch) {
+    uint row = slot / pitch;
+    uint col = slot - row * pitch;
+    return ivec2(col * 8u, row * 8u);
+}
+
+void main() {
+    uint wi = gl_WorkGroupID.x;
+    if (wi >= pc.max_slots)
+        return;
+
+    uvec4 item = worklist.items[wi];
+    ivec2 lid = ivec2(gl_LocalInvocationID.xy);
+
+    uint p_val;
+    if (item.x != 0xffffffffu) {
+        ivec2 p_xy = slot_origin(item.x, pc.prim_pitch) + lid;
+        uint raw = texelFetch(u_prim_atlas, p_xy, 0).r;
+        // Matches #23577 / #23588: 0x3c820821 = 1.0 / 63.0f, squared to recover linear shadow in [0, 1].
+        float s = float(raw & 63u) * 0.0158730168;
+        p_val = uint(clamp(s * s, 0.0, 1.0) * 255.0 + 0.5);
+    } else {
+        p_val = item.y;
+    }
+
+    uint s_val;
+    if (item.z >= 256u) {
+        ivec2 s_xy = slot_origin(item.z - 256u, pc.sec_pitch) + lid;
+        s_val = texelFetch(u_sec_atlas, s_xy, 0).r;
+    } else {
+        s_val = item.z;
+    }
+
+    ivec2 dst_xy = slot_origin(item.w, pc.dst_pitch) + lid;
+    if (dst_xy.x < int(pc.dst_w) && dst_xy.y < int(pc.dst_h))
+        imageStore(u_dst_atlas, dst_xy, uvec4(min(p_val, s_val), 0u, 0u, 0u));
+}

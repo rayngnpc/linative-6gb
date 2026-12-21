@@ -1,0 +1,89 @@
+name	id	args	ret	convert	params	doc
+accuracy	1343f329c80b52a9	e+	i	-	ped	Shooting accuracy of the ped; set_accuracy sets it
+accuracy_against_player	a68945dd236d8c26	e+	f	-	ped	Accuracy factor of the ped against the player; 1 is normal
+ammo	aa86b93ec62ddfce	e+i	i	-	ped,ammo_type	Rounds of the ammo type (a hash, see weapon.default_ammo) that the ped carries
+base_maximum_health	d02624b2f79fc723	e+	i	-	ped	Base maximum health of the ped; set_base_maximum_health sets it
+bone_index	41a551cec0bd72f7	e+i	i	-	ped,bone_id	Index of a bone of the ped from the bone id of its skeleton; entity.bone_position takes it
+combat_target	6bff5f4a3299015d	e+	e+	-	ped	Ped that the ped is in combat with, or nil
+damage_from_non_players	d60941296d371535	e+	f	-	ped	Damage factor of the ped from attackers other than the player; 1 is normal
+damage_source	e956e86716429496	e+	e+	-	ped	Entity that damaged the ped last, or nil for a ped without damage
+damage_taken_from	d13f5b71c9a1b7b0	e+e+	f	-	ped,source	Health that the ped lost to damage from source; 0 when source did not damage it
+death_source	147b8d736c3749b2	e+	e+	-	ped	Entity that killed the ped, or nil while the ped lives
+death_weapon	4d2d23a6e9001bd5	e+	i	-	ped	Hash of the weapon that killed the ped; 0 while it lives
+default_relationship_group	e84e1c71bd022f0f	e+	i	-	ped	Hash of the default relationship group of the ped
+defense_against_player	28911c5889c05756	e+	f	-	ped	Defense factor of the ped against the player; 1 is normal
+desired_heading	14f8f79aa4fe3262	e+	f	degrees	ped	Desired heading of the ped in degrees; equal to the heading while the ped stands
+drunkenness	b965429790489bbd	e+	f	-	ped	Drunkenness of the ped; 0 is sober
+drunkenness_step	bc408ba01ca9b0aa	e+	i	-	ped	Drunkenness of the ped in whole steps: 0 when sober, higher at higher drunkenness
+fall_height	b91b80b6976dc1f1	e+	f	-	ped	Fall height of the ped; set_fall_height sets it
+handcuff	69182e8b867efc85	e+	-	-	ped	Put handcuffs on the ped until remove_handcuffs; is_handcuffed returns true
+has_endless_ammo	ba8d5afa8221d032	e+	b	-	ped	True when the ped has endless ammo for all weapons; set_endless_ammo sets it
+has_endless_clip	a4b340bdb0255de6	e+	b	-	ped	True when the clip of the ped does not run empty; set_endless_clip sets it
+is_animal	0bab99d665eff0e3	e+	b	-	ped	True when the ped is an animal; false for a human
+is_bird	9ed3b6563cb95ab9	e+	b	-	ped	True when the ped is a bird; false for a human and for other animals
+is_blocking_permanent_events	0fcd5772d974c514	e+	b	-	ped	True when the ped ignores events that are not temporary
+is_collision_loaded_around	ad4630a3414e9ff6	e+	b	-	ped	True when the map collision around the ped is loaded; false for a ped far from the player
+is_dead	18afb44582a4e077	e+	b	-	ped	True when the ped is dead (health 0); false while it lives
+is_drunk	10e774ddaf0edb19	e+	b	-	ped	True when the ped is drunk; false when sober (drunkenness 0)
+is_entering_vehicle	a8ddb87144f9d4d4	e+	b	-	ped	True while the ped gets into a vehicle; false while it walks or stands
+is_handcuffed	436ef97a8b1aa64c	e+	b	-	ped	True when the ped wears handcuffs
+is_human	566d8862467ff9e2	e+	b	-	ped	True when the ped is a human; false for an animal
+is_in_boat	f73bb8b4588f1292	e+	b	-	ped	True when the ped sits in the driver seat of a boat; false on foot and in other vehicles
+is_in_combat_with	9959d871b7a60e03	e+e+	b	-	ped,target	True while the ped is in combat with the target ped
+is_in_scenario	37863328d6a1c331	e+	b	-	ped	True while the ped performs a scenario task; false before it starts and after its tasks are cleared
+is_in_vehicle	124601077d955a79	e+	b	-	ped	True when the ped sits in a vehicle
+is_male	8b7745b99260a055	e+	b	-	ped	True when the ped is male; one value per ped model
+is_occluded	7b9ba9dbebfe7717	e+	b	-	ped	True when the world, for instance the ground, hides the ped from the rendering camera
+is_on_foot	4c80a64dfe011982	e+	b	-	ped	True when the ped is on foot, not in a vehicle
+is_pain_muted	c02ab9dc172dc0e7	e+	b	-	ped	True when the pain sounds of the ped are marked as muted; set_pain_muted sets it
+is_player	73934974edacb3cb	e+	b	-	ped	True when the ped is the player
+is_running	e890d75d3ad79003	e+	b	-	ped	True when the ped runs; false while it walks
+is_sitting_in	86dcf03d57f755e2	e+e+	b	-	ped,vehicle	True when the ped sits in this vehicle; false on foot and in another vehicle
+is_sprinting	d3f03e97a81ba832	e+	b	-	ped	True when the ped sprints; false while it walks
+is_still	1070fe7f53d6dac1	e+	b	-	ped	True when the ped does not move; a frozen ped is still
+is_visibility_tracked	17786714aefdcf83	e+	b	-	ped	True when the visible part of the ped is tracked; track_visibility starts it
+is_visible	805bfb3500369134	e+	b	-	ped	True when the ped is visible; false after set_visible false
+is_visible_at_least	dd4b49beff1901c9	e+f	b	-	ped,percent	True when at least percent of the tracked ped is visible
+is_walking	d464f8e521b3e7b4	e+	b	-	ped	True while the ped walks; false while it stands
+is_weapon_group_in_hand	c981a23d29869d65	e+i	b	-	ped,weapon_group	True when the weapon in the hand of the ped is in weapon_group (a hash, see weapon.group)
+last_vehicle	1baf6545a8d34cfd	e+	e+	-	ped	Vehicle that the ped sat in last, or nil for a new ped
+put_in_vehicle	61e3f9c208a4f29d	e+e+i	-	-	ped,vehicle,seat	Put the ped into a seat of the vehicle at once; seat -1 is the driver seat
+relationship_group	9d26a0fb82422fb7	e+	i	-	ped	Hash of the relationship group of the ped
+remove_drunkenness	11f9f41c1a1c8e20	e+	-	-	ped	Set the drunkenness of the ped to 0 (sober)
+remove_from_vehicle	44c88ed01f49e127	e+	-	-	ped	Move the ped out of its vehicle at once; the ped is on foot afterwards
+remove_handcuffs	707803b098bf90d3	e+	-	-	ped	Take the handcuffs off the ped; is_handcuffed returns false afterwards
+remove_maximum_move_ratio	213b0a1d34b279b2	e+	-	-	ped	Lift the cap of set_maximum_move_ratio; a ped stopped by ratio 0 walks again
+remove_sweat	ebd9415696accf5c	e+	-	-	ped	Set the sweat of the ped to 0
+remove_wetness	255bc181638df889	e+	-	-	ped	Set the wetness of the ped to 0 (dry)
+reset_damage_from_non_players	e6faef125dae0161	e+	-	-	ped	Set the damage factor of the ped from attackers other than the player back to its start value
+revive	74639fca8e43717c	e+	-	-	ped	Bring the dead ped back to life; its health is above 0 afterwards
+seat	ddd5ff1ab18934a8	e+	i	-	ped	Seat of the ped in its vehicle: -1 the driver seat, 0 and up passenger seats; -3 on foot
+set_accuracy	e2b62149851047a3	e+i	-	-	ped,accuracy	Set the shooting accuracy of the ped; accuracy returns it
+set_accuracy_against_player	e899752c3dd99559	e+f	-	-	ped,factor	Set the accuracy factor of the ped against the player; 1 is normal
+set_base_maximum_health	b0cbe62c0a09c873	e+i	-	-	ped,health	Set the base maximum health of the ped; base_maximum_health returns it
+set_blocking_permanent_events	9268240b607556b2	e+b	-	-	ped,on	Make the ped ignore events that are not temporary (true), or not (false)
+set_damage_from_non_players	46ec379f8c4906f8	e+f	-	-	ped,factor	Set the damage factor of the ped from attackers other than the player; 1 is normal
+set_default_relationship_group	ae786617524c0df9	e+i	-	-	ped,group	Set the default relationship group of the ped by the hash of the group
+set_defense_against_player	02b214f5f961220e	e+f	-	-	ped,factor	Set the defense factor of the ped against the player; 1 is normal
+set_endless_ammo	b97496400434a90c	e+b	-	-	ped,on	Give the ped endless ammo for all weapons (true) or not (false); has_endless_ammo returns it
+set_endless_clip	494358be0455e1f9	e+b	-	-	ped,on	Give the ped a clip that does not run empty (true) or not (false); has_endless_clip returns it
+set_fall_height	904a2993ea9f3327	e+f	-	-	ped,height	Set the fall height of the ped; fall_height returns it
+set_maximum_move_ratio	bd882d146bfe0d2d	e+f	-	-	ped,ratio	Cap the move ratio of the ped; 0 stops a walking ped; remove_maximum_move_ratio lifts the cap
+set_pain_muted	6bf04f17565be3e1	e+i	-	-	ped,on	Mark the pain sounds of the ped as muted (on 1) or not (on 0); is_pain_muted returns true or false
+set_relationship_group	7d62226d37f58b53	e+i	-	-	ped,group	Set the relationship group of the ped by the hash of the group
+set_stamina_recharge	c5754b5bcba36066	e+f	-	-	ped,factor	Set the stamina recharge factor of the ped
+set_stamina_use	7a276db410a5c2dd	e+f	-	-	ped,factor	Set the stamina use factor of the ped; 1 is normal
+set_sweat	a69c82e0d84fbfa0	e+f	-	-	ped,sweat	Set the sweat of the ped; sweat returns it
+set_visible	37b27ed0e86b4b03	e+b	-	-	ped,on	Show (true) or hide (false) the ped; is_visible returns it
+set_weapon_damage_against_player	ee484ef528851b79	e+f	-	-	ped,factor	Set the weapon damage factor of the ped against the player; 1 is normal
+set_wetness	8f175d3406300a44	e+f	-	-	ped,wetness	Set the wetness of the ped
+stamina_recharge	09cb540f1897814d	e+	f	-	ped	Stamina recharge factor of the ped
+stamina_use	a65f76a47da0922a	e+	f	-	ped	Stamina use factor of the ped; 1 is normal
+sweat	3ebfabe9d5a7677e	e+	f	-	ped	Sweat of the ped; set_sweat sets it
+track_visibility	67dfc8f39ff4422d	e+	-	-	ped	Start to track the visible part of the ped; is_visible_at_least needs it
+unarmed_weapon	12d191def700ef66	e+	i	-	ped	Hash of the unarmed weapon of the ped
+was_damaged_by_ped	d2ad278166cb163b	e+	b	-	ped	True after a ped damaged the ped; false for a new ped
+weapon_ammo_type	cd94608b80152c74	e+i	i	-	ped,weapon	Hash of the ammo type of the weapon of the ped; 0 when the ped does not have the weapon
+weapon_damage_against_player	f51d11eb6c918352	e+	f	-	ped	Weapon damage factor of the ped against the player; 1 is normal
+weapon_in_hand	a8fed2547bda3a0f	e+	i	-	ped	Hash of the weapon in the hand of the ped; 0 when it holds no weapon
+wetness	4c68aa237855126a	e+	f	-	ped	Wetness of the ped; 0 is dry

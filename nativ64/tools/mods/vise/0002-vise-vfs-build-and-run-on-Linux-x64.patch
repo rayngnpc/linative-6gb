@@ -1,0 +1,1218 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 12:39:26 +0000
+Subject: [PATCH 02/11] vise-vfs: build and run on Linux x64
+
+libvise-vfs.so for VISE's Linux core. The game is Windows x64 code run
+natively, so every function it calls here (the GetDevice and
+RegisterStreamingFile detours, the loose device's slots) and every game
+function called from here is ms_abi (VISE_VFS_GAME_ABI). vfs_os.hpp has the
+Linux side of the few OS calls: reads through process_vm_readv, the image
+found by its PE stamp, the module pinned with RTLD_NODELETE, its folder from
+dladdr; the admission lock is a pthread rwlock. The unit tests' mock game
+functions use the same convention.
+---
+ plugins/vise-vfs/CMakeLists.txt             |  29 +++-
+ plugins/vise-vfs/src/fidevice_hook.cpp      |  61 ++++++--
+ plugins/vise-vfs/src/plugin_entry.cpp       |   8 +
+ plugins/vise-vfs/src/stream_hook.cpp        | 125 +++++++++++----
+ plugins/vise-vfs/src/vfs_device_wrapper.hpp |  71 ++++-----
+ plugins/vise-vfs/src/vfs_os.hpp             | 165 ++++++++++++++++++++
+ plugins/vise-vfs/tests/vfs_tests.cpp        |  62 ++++----
+ 7 files changed, 397 insertions(+), 124 deletions(-)
+ create mode 100644 plugins/vise-vfs/src/vfs_os.hpp
+
+diff --git a/plugins/vise-vfs/CMakeLists.txt b/plugins/vise-vfs/CMakeLists.txt
+index 10a476e..69dc297 100644
+--- a/plugins/vise-vfs/CMakeLists.txt
++++ b/plugins/vise-vfs/CMakeLists.txt
+@@ -1,23 +1,36 @@
+ # VISE Loose-File Virtual Filesystem Redirection Plugin (vise-vfs.asi)
+ #
+ # - Portable unit tests (`vise_vfs_tests`) build and run on both Windows and Linux.
+-# - The live `.asi` plugin (`vise-vfs.asi`) and offline smoke test build on Win64.
++# - The live plugin builds on Win64 (`vise-vfs.asi`) and Linux x64 (`libvise-vfs.so`); the
++#   offline smoke test on Win64.
+ 
+-if(WIN32)
++if(WIN32 OR (CMAKE_SYSTEM_NAME STREQUAL "Linux" AND CMAKE_SYSTEM_PROCESSOR MATCHES "x86_64|AMD64"))
+     add_library(vise_vfs_asi SHARED
+         src/plugin_entry.cpp
+-        src/native_probe_1021.cpp
++        $<$<BOOL:${WIN32}>:${CMAKE_CURRENT_SOURCE_DIR}/src/native_probe_1021.cpp>
+         src/fidevice_hook.cpp
+         src/stream_hook.cpp
+         "${PROJECT_SOURCE_DIR}/core/src/hook_memory.cpp"
++        "${PROJECT_SOURCE_DIR}/core/src/hook_memory_linux.cpp"
+         "${PROJECT_SOURCE_DIR}/core/src/thread_suspend.cpp"
+     )
+ 
+-    set_target_properties(vise_vfs_asi PROPERTIES
+-        PREFIX ""
+-        OUTPUT_NAME "vise-vfs"
+-        SUFFIX ".asi"
+-    )
++    if(WIN32)
++        set_target_properties(vise_vfs_asi PROPERTIES
++            PREFIX ""
++            OUTPUT_NAME "vise-vfs"
++            SUFFIX ".asi"
++        )
++    else()
++        # A plugin of VISE's Linux core (libvise_core.so loads plugins/*.so).
++        set_target_properties(vise_vfs_asi PROPERTIES
++            PREFIX "lib"
++            OUTPUT_NAME "vise-vfs"
++            SUFFIX ".so"
++            POSITION_INDEPENDENT_CODE ON
++        )
++        target_link_libraries(vise_vfs_asi PRIVATE ${CMAKE_DL_LIBS})
++    endif()
+ 
+     target_include_directories(vise_vfs_asi PRIVATE
+         "${PROJECT_SOURCE_DIR}/core/include"
+diff --git a/plugins/vise-vfs/src/fidevice_hook.cpp b/plugins/vise-vfs/src/fidevice_hook.cpp
+index 7eb5970..2791176 100644
+--- a/plugins/vise-vfs/src/fidevice_hook.cpp
++++ b/plugins/vise-vfs/src/fidevice_hook.cpp
+@@ -1,7 +1,8 @@
+ #include "fidevice_hook.hpp"
+ 
+-#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+-#  define VISE_VFS_WIN64 1
++#include "vfs_os.hpp"
++
++#if VISE_VFS_OS_WIN64
+ #  ifndef WIN32_LEAN_AND_MEAN
+ #    define WIN32_LEAN_AND_MEAN
+ #  endif
+@@ -9,9 +10,10 @@
+ #    define NOMINMAX
+ #  endif
+ #  include <Windows.h>
++#endif
++#define VISE_VFS_LIVE (VISE_VFS_OS_WIN64 || VISE_VFS_OS_LINUX64)
++#if VISE_VFS_LIVE
+ #  include "hook_memory.hpp"
+-#else
+-#  define VISE_VFS_WIN64 0
+ #endif
+ 
+ #include <array>
+@@ -49,11 +51,11 @@ void set_detail(std::string* out, const char* message) noexcept {
+     }
+ }
+ 
+-#if VISE_VFS_WIN64
++#if VISE_VFS_LIVE
+ 
+ // Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) fingerprint & RVAs.
+-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
+-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
++constexpr uint32_t kScarlettImageSize = 0x0B06D000u;
++constexpr uint32_t kScarlettTimestamp = 0x6AF783D4u;
+ 
+ constexpr uintptr_t kRvaGetDeviceThunk    = 0x00968480u; // 16-byte jmp thunk + int3 pad
+ constexpr uintptr_t kRvaGetDeviceBody     = 0x00968490u; // real GetDevice body
+@@ -66,7 +68,7 @@ constexpr std::array<uint8_t, 16u> kExpectedGetDeviceThunk = {
+     0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu, 0xCCu
+ };
+ 
+-using GetDeviceFn = FiDeviceObject* (*)(const char* filename, uint8_t read_only);
++using GetDeviceFn = FiDeviceObject* (VISE_VFS_GAME_ABI *)(const char* filename, uint8_t read_only);
+ 
+ namespace hook_memory = vise::core::hook_memory;
+ constexpr std::size_t kDeviceJumpSize = 5u;
+@@ -85,6 +87,7 @@ struct HookState {
+ 
+ HookState g_hook{};
+ 
++#if VISE_VFS_OS_WIN64
+ bool is_readable_region(uintptr_t addr, size_t bytes) noexcept {
+     if (addr == 0u || bytes == 0u || addr > std::numeric_limits<uintptr_t>::max() - bytes) {
+         return false;
+@@ -138,6 +141,18 @@ bool match_scarlett_image_at(uintptr_t base) noexcept {
+            nt.FileHeader.TimeDateStamp == kScarlettTimestamp;
+ }
+ 
++#else
++bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
++    return os::read_memory(addr, dst, len);
++}
++
++bool match_scarlett_image_at(uintptr_t base) noexcept {
++    uint32_t size = 0u, stamp = 0u;
++    return os::pe_identity(base, size, stamp) && size == kScarlettImageSize &&
++           stamp == kScarlettTimestamp;
++}
++#endif
++
+ // Last base found, so the early-attach watcher (polling every 1 ms) doesn't walk the
+ // whole address space on every attempt.
+ std::atomic<uintptr_t> g_cached_game_base{0u};
+@@ -154,6 +169,7 @@ uintptr_t find_scarlett_game_base() noexcept {
+     return found;
+ }
+ 
++#if VISE_VFS_OS_WIN64
+ uintptr_t find_scarlett_game_base_uncached() noexcept {
+     // Fast path: check canonical Xbox/Scarlett load address first
+     constexpr uintptr_t kDefaultBase = 0x140000000ULL;
+@@ -186,7 +202,13 @@ uintptr_t find_scarlett_game_base_uncached() noexcept {
+     return 0u;
+ }
+ 
+-FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
++#else
++uintptr_t find_scarlett_game_base_uncached() noexcept {
++    return os::find_image(kScarlettImageSize, kScarlettTimestamp);
++}
++#endif
++
++VISE_VFS_GAME_ABI FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
+     GetDeviceFn original = nullptr;
+     VfsIndex* index = nullptr;
+     {
+@@ -215,7 +237,7 @@ FiDeviceObject* get_device_detour(const char* filename, uint8_t read_only) {
+     return original(filename, read_only);
+ }
+ 
+-#endif // VISE_VFS_WIN64
++#endif // VISE_VFS_LIVE
+ 
+ } // namespace
+ 
+@@ -235,11 +257,11 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
+                                         RedirectLogFn log_fn,
+                                         void* log_user,
+                                         std::string* out_detail) noexcept {
+-#if !VISE_VFS_WIN64
++#if !VISE_VFS_LIVE
+     (void)index;
+     (void)log_fn;
+     (void)log_user;
+-    set_detail(out_detail, "Win64 host required for live RAGE9 fiDevice hook");
++    set_detail(out_detail, "Win64 or Linux x64 host required for live RAGE9 fiDevice hook");
+     return HookInstallResult::UnsupportedPlatform;
+ #else
+     if (g_hook.installed.load(std::memory_order_acquire)) {
+@@ -299,10 +321,15 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
+     }
+     const auto detour = reinterpret_cast<uintptr_t>(&get_device_detour);
+     hook_memory::write_abs_jmp64(relay.data(), detour);
++#if VISE_VFS_OS_WIN64
+     HMODULE module = nullptr;
+-    if (!relay.make_executable() ||
+-        !GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+-                            reinterpret_cast<LPCWSTR>(detour), &module)) {
++    const bool pinned =
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                           reinterpret_cast<LPCWSTR>(detour), &module) != 0;
++#else
++    const bool pinned = os::pin_module_of(reinterpret_cast<const void*>(detour));
++#endif
++    if (!relay.make_executable() || !pinned) {
+         set_detail(out_detail, "could not prepare the GetDevice detour");
+         return HookInstallResult::ProtectFailed;
+     }
+@@ -340,7 +367,7 @@ HookInstallResult FiDeviceHook::install(VfsIndex* index,
+ }
+ 
+ bool FiDeviceHook::uninstall() noexcept {
+-#if VISE_VFS_WIN64
++#if VISE_VFS_LIVE
+     bool restored = false;
+     {
+         std::lock_guard lock(g_hook.admission);
+@@ -371,7 +398,7 @@ bool FiDeviceHook::uninstall() noexcept {
+ }
+ 
+ bool FiDeviceHook::installed() const noexcept {
+-#if VISE_VFS_WIN64
++#if VISE_VFS_LIVE
+     return g_hook.installed.load(std::memory_order_acquire);
+ #else
+     return false;
+diff --git a/plugins/vise-vfs/src/plugin_entry.cpp b/plugins/vise-vfs/src/plugin_entry.cpp
+index 9202b03..aff28bd 100644
+--- a/plugins/vise-vfs/src/plugin_entry.cpp
++++ b/plugins/vise-vfs/src/plugin_entry.cpp
+@@ -4,6 +4,7 @@
+ #include "stream_index.hpp"
+ #include "vfs_config.hpp"
+ #include "vfs_index.hpp"
++#include "vfs_os.hpp"
+ 
+ #include <vise.hpp>
+ #include <vise_startup_vfs.h>
+@@ -567,6 +568,10 @@ std::filesystem::path current_module_dir() {
+     }
+     return std::filesystem::path(path_buf).parent_path();
+ }
++#elif VISE_VFS_OS_LINUX64
++std::filesystem::path current_module_dir() {
++    return vise_vfs::os::module_dir_of(reinterpret_cast<const void*>(&current_module_dir));
++}
+ #else
+ std::filesystem::path current_module_dir() {
+     return std::filesystem::current_path();
+@@ -1351,9 +1356,11 @@ VISE_PLUGIN_SHUTDOWN(const vise_host_api_v1* host) {
+     }
+ }
+ 
++#if defined(_WIN32)
+ // Private 1.0.2.1 development entry. Independent of the public v1 global
+ // resolver barrier. Called under the core startup lease, before script ticks.
+ // No override installation, file readback, script callbacks or VISE logging.
++// Windows only: its native probe and the variables that drive it.
+ extern "C" VISE_PLUGIN_EXPORT int VISE_CALL
+ vise_vfs_private_mount_1021(std::uintptr_t image) noexcept {
+     if (image == 0u) {
+@@ -1370,6 +1377,7 @@ vise_vfs_private_mount_1021(std::uintptr_t image) noexcept {
+     }
+     return 1;
+ }
++#endif
+ 
+ extern "C" VISE_PLUGIN_EXPORT vise_vfs_startup_result VISE_CALL
+ vise_vfs_on_filesystem_ready_v1(void) {
+diff --git a/plugins/vise-vfs/src/stream_hook.cpp b/plugins/vise-vfs/src/stream_hook.cpp
+index cefc87d..551e3f2 100644
+--- a/plugins/vise-vfs/src/stream_hook.cpp
++++ b/plugins/vise-vfs/src/stream_hook.cpp
+@@ -3,8 +3,9 @@
+ #include "readable_regions.hpp"
+ #include <vector>
+ 
+-#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+-#  define VISE_VFS_STREAM_WIN64 1
++#include "vfs_os.hpp"
++
++#if VISE_VFS_OS_WIN64
+ #  ifndef WIN32_LEAN_AND_MEAN
+ #    define WIN32_LEAN_AND_MEAN
+ #  endif
+@@ -12,9 +13,13 @@
+ #    define NOMINMAX
+ #  endif
+ #  include <Windows.h>
++#endif
++#define VISE_VFS_STREAM_LIVE (VISE_VFS_OS_WIN64 || VISE_VFS_OS_LINUX64)
++#if VISE_VFS_STREAM_LIVE
+ #  include "hook_memory.hpp"
+-#else
+-#  define VISE_VFS_STREAM_WIN64 0
++#endif
++#if VISE_VFS_OS_LINUX64
++#  include <pthread.h>
+ #endif
+ 
+ #include <array>
+@@ -55,11 +60,11 @@ void set_detail_msg(std::string* out_detail, const char* msg) noexcept {
+     }
+ }
+ 
+-#if VISE_VFS_STREAM_WIN64
++#if VISE_VFS_STREAM_LIVE
+ 
+ // Verified GTA VI Xbox Series 1.0.2.1 (game_scarlett_master.exe) fingerprint & RVAs.
+-constexpr DWORD kScarlettImageSize = 0x0B06D000u;
+-constexpr DWORD kScarlettTimestamp = 0x6AF783D4u;
++constexpr uint32_t kScarlettImageSize = 0x0B06D000u;
++constexpr uint32_t kScarlettTimestamp = 0x6AF783D4u;
+ 
+ constexpr uintptr_t kRvaRawStreamerInstancePtr      = 0x07BC7FC0u; // RawStreamer* global
+ constexpr uintptr_t kRvaRawStreamerVtable           = 0x0631CDD0u; // RawStreamer primary vtable
+@@ -116,21 +121,21 @@ struct StreamingLookupKey {
+ };
+ static_assert(sizeof(StreamingLookupKey) == 16u, "StreamingLookupKey must be 16 bytes");
+ 
+-using GetEntryIndexFn         = uint16_t (*)(void* self, const char* filename);
+-using GetHash32Fn             = uint32_t (*)(void* self, uint32_t handle);
+-using GetHash64Fn             = uint64_t (*)(void* self, uint32_t handle);
+-using GetFileTypeIdFn         = uint32_t (*)(void* self, uint32_t handle);
+-using IsResourceFn            = uint8_t  (*)(void* self, uint32_t handle);
+-using GetResourceInfoFn       = void*    (*)(void* self, uint32_t* out_info, uint32_t handle);
+-using GetCollectionFn         = void*    (*)(void* registry, uint32_t handle);
+-using RegisterStreamingFileFn = uint32_t* (*)(uint32_t* out_str_index, uint32_t handle);
+-using GetStreamingModuleFn    = void*    (*)(uint32_t type_id);
+-using ModUsesHash64Fn         = uint8_t  (*)(void* mod);
+-using ModFindSlotFn           = void     (*)(void* mod, uint32_t* out_local_idx, const StreamingLookupKey* key);
+-using MakeStrIndexFn          = uint32_t* (*)(uint32_t base_index, uint32_t* out_str_index, uint32_t local_idx);
+-using IsLoadedFn              = uint8_t  (*)(uint32_t str_index);
+-using SetObjectHandleFn       = void     (*)(uint32_t* str_index, uint32_t handle);
+-using SetResourceFlagFn       = void     (*)(uint32_t str_index, uint8_t is_resource);
++using GetEntryIndexFn         = uint16_t (VISE_VFS_GAME_ABI *)(void* self, const char* filename);
++using GetHash32Fn             = uint32_t (VISE_VFS_GAME_ABI *)(void* self, uint32_t handle);
++using GetHash64Fn             = uint64_t (VISE_VFS_GAME_ABI *)(void* self, uint32_t handle);
++using GetFileTypeIdFn         = uint32_t (VISE_VFS_GAME_ABI *)(void* self, uint32_t handle);
++using IsResourceFn            = uint8_t (VISE_VFS_GAME_ABI *)(void* self, uint32_t handle);
++using GetResourceInfoFn       = void* (VISE_VFS_GAME_ABI *)(void* self, uint32_t* out_info, uint32_t handle);
++using GetCollectionFn         = void* (VISE_VFS_GAME_ABI *)(void* registry, uint32_t handle);
++using RegisterStreamingFileFn = uint32_t* (VISE_VFS_GAME_ABI *)(uint32_t* out_str_index, uint32_t handle);
++using GetStreamingModuleFn    = void* (VISE_VFS_GAME_ABI *)(uint32_t type_id);
++using ModUsesHash64Fn         = uint8_t (VISE_VFS_GAME_ABI *)(void* mod);
++using ModFindSlotFn           = void (VISE_VFS_GAME_ABI *)(void* mod, uint32_t* out_local_idx, const StreamingLookupKey* key);
++using MakeStrIndexFn          = uint32_t* (VISE_VFS_GAME_ABI *)(uint32_t base_index, uint32_t* out_str_index, uint32_t local_idx);
++using IsLoadedFn              = uint8_t (VISE_VFS_GAME_ABI *)(uint32_t str_index);
++using SetObjectHandleFn       = void (VISE_VFS_GAME_ABI *)(uint32_t* str_index, uint32_t handle);
++using SetResourceFlagFn       = void (VISE_VFS_GAME_ABI *)(uint32_t str_index, uint8_t is_resource);
+ 
+ struct MapTypesRequestLookup {
+     uintptr_t table = 0u;
+@@ -139,13 +144,25 @@ struct MapTypesRequestLookup {
+     uint8_t inserted = 0xFFu;
+ };
+ static_assert(offsetof(MapTypesRequestLookup, inserted) == 0x10u);
+-using GetModuleSlotFn = uint8_t* (*)(void* mod, uint32_t local_index);
+-using RequestPermanentMapTypesFn = void (*)(MapTypesRequestLookup*,
++using GetModuleSlotFn = uint8_t* (VISE_VFS_GAME_ABI *)(void* mod, uint32_t local_index);
++using RequestPermanentMapTypesFn = void (VISE_VFS_GAME_ABI *)(MapTypesRequestLookup*,
+                                              const uint32_t* store_index,
+                                              const uint32_t* stream_index,
+                                              const uint16_t* request_flags);
+ 
+ namespace hook_memory = vise::core::hook_memory;
++
++#if VISE_VFS_OS_LINUX64
++// The detour's admission lock: a statically initialised reader-writer lock, as
++// SRWLOCK is on Windows.
++using SRWLOCK = pthread_rwlock_t;
++#  define SRWLOCK_INIT PTHREAD_RWLOCK_INITIALIZER
++inline void AcquireSRWLockShared(SRWLOCK* lock) noexcept { (void)pthread_rwlock_rdlock(lock); }
++inline void ReleaseSRWLockShared(SRWLOCK* lock) noexcept { (void)pthread_rwlock_unlock(lock); }
++inline void AcquireSRWLockExclusive(SRWLOCK* lock) noexcept { (void)pthread_rwlock_wrlock(lock); }
++inline void ReleaseSRWLockExclusive(SRWLOCK* lock) noexcept { (void)pthread_rwlock_unlock(lock); }
++#endif
++
+ constexpr std::size_t kStreamJumpSize = 5u;
+ constexpr std::size_t kMovedPrologueSize = 6u; // Three complete push instructions.
+ 
+@@ -218,6 +235,7 @@ Fn addr_to_fn(uintptr_t addr) noexcept {
+ // registers; see ReadableRegions for why their regions are remembered.
+ ReadableRegions g_readable_regions;
+ 
++#if VISE_VFS_OS_WIN64
+ RegionAnswer query_region(uintptr_t addr) noexcept {
+     MEMORY_BASIC_INFORMATION mbi{};
+     if (!VirtualQuery(reinterpret_cast<const void*>(addr), &mbi, sizeof(mbi))) {
+@@ -255,6 +273,14 @@ bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
+ #endif
+ }
+ 
++#else
++// Linux asks the kernel about each read (process_vm_readv): one system call,
++// no page-table walk to size a region, so nothing is remembered.
++bool safe_read_bytes(uintptr_t addr, void* dst, size_t len) noexcept {
++    return os::read_memory(addr, dst, len);
++}
++#endif
++
+ bool safe_read_ptr(uintptr_t addr, uintptr_t& out) noexcept {
+     out = 0u;
+     return safe_read_bytes(addr, &out, sizeof(out));
+@@ -275,6 +301,7 @@ bool safe_read_u32(uintptr_t addr, uint32_t& out) noexcept {
+     return safe_read_bytes(addr, &out, sizeof(out));
+ }
+ 
++#if VISE_VFS_OS_WIN64
+ bool match_scarlett_image_at(uintptr_t base) noexcept {
+     IMAGE_DOS_HEADER dos{};
+     if (!safe_read_bytes(base, &dos, sizeof(dos)) || dos.e_magic != IMAGE_DOS_SIGNATURE) {
+@@ -333,6 +360,32 @@ uintptr_t find_scarlett_game_base() noexcept {
+     return 0u;
+ }
+ 
++#else
++uintptr_t find_scarlett_game_base() noexcept {
++    static std::atomic<uintptr_t> s_cached_base{0u};
++    const uintptr_t cached = s_cached_base.load(std::memory_order_relaxed);
++    uint32_t size = 0u, stamp = 0u;
++    if (cached != 0u && os::pe_identity(cached, size, stamp) && size == kScarlettImageSize &&
++        stamp == kScarlettTimestamp) {
++        return cached;
++    }
++    const uintptr_t found = os::find_image(kScarlettImageSize, kScarlettTimestamp);
++    s_cached_base.store(found, std::memory_order_relaxed);
++    return found;
++}
++
++// No Windows unwinder walks this code on Linux: the trampoline keeps the
++// layout, and registering its unwind data is a no-op.
++struct RUNTIME_FUNCTION {
++    uint32_t BeginAddress;
++    uint32_t EndAddress;
++    uint32_t UnwindData;
++};
++using DWORD64 = uint64_t;
++inline bool RtlAddFunctionTable(RUNTIME_FUNCTION*, uint32_t, DWORD64) noexcept { return true; }
++inline bool RtlDeleteFunctionTable(RUNTIME_FUNCTION*) noexcept { return true; }
++#endif
++
+ // The trampoline pushes nonvolatile registers before resuming the original
+ // prologue. Register unwind codes for the instructions executed in this block.
+ struct StreamTrampoline {
+@@ -796,7 +849,7 @@ std::size_t bind_pending_entries_live(StreamIndex* index,
+ StreamSyncSummary sync_stream_entries(StreamIndex& index, RegisterStreamingFileFn original,
+                                       EarlyAddonRetry* early_retry) noexcept;
+ 
+-uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handle) {
++VISE_VFS_GAME_ABI uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handle) {
+     const StreamCall call;
+     const auto original = addr_to_fn<RegisterStreamingFileFn>(reinterpret_cast<uintptr_t>(
+         call.original()));
+@@ -924,7 +977,7 @@ uint32_t* register_streaming_file_detour(uint32_t* out_str_index, uint32_t handl
+     return result;
+ }
+ 
+-#endif // VISE_VFS_STREAM_WIN64
++#endif // VISE_VFS_STREAM_LIVE
+ 
+ } // namespace
+ 
+@@ -1019,7 +1072,7 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
+                                             StreamLogFn log_fn,
+                                             void* log_user,
+                                             std::string* out_detail) noexcept {
+-#if !VISE_VFS_STREAM_WIN64
++#if !VISE_VFS_STREAM_LIVE
+     (void)index;
+     (void)log_fn;
+     (void)log_user;
+@@ -1092,9 +1145,15 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
+ 
+     // A caller can have branched to the detour before admission closes. Keep
+     // both the ASI and published trampoline mapped for that caller.
++#if VISE_VFS_OS_WIN64
+     HMODULE module = nullptr;
+-    if (!GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+-                            reinterpret_cast<LPCWSTR>(detour), &module)) {
++    const bool pinned =
++        GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
++                           reinterpret_cast<LPCWSTR>(detour), &module) != 0;
++#else
++    const bool pinned = os::pin_module_of(reinterpret_cast<const void*>(detour));
++#endif
++    if (!pinned) {
+         (void)RtlDeleteFunctionTable(&code->function);
+         set_detail_msg(out_detail, "could not pin the streaming detour module");
+         return StreamHookInstallResult::ProtectFailed;
+@@ -1138,7 +1197,7 @@ StreamHookInstallResult StreamHook::install(StreamIndex* index,
+ #endif
+ }
+ 
+-#if VISE_VFS_STREAM_WIN64
++#if VISE_VFS_STREAM_LIVE
+ namespace {
+ 
+ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreamingFileFn original,
+@@ -1290,7 +1349,7 @@ StreamSyncSummary sync_stream_entries(StreamIndex& stream_index, RegisterStreami
+ #endif
+ 
+ StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
+-#if VISE_VFS_STREAM_WIN64
++#if VISE_VFS_STREAM_LIVE
+     const StreamCall call(this);
+     if (call && g_stream_hook.index != nullptr && g_stream_hook.index->enabled()) {
+         const auto sync = g_stream_hook.index->try_sync();
+@@ -1305,7 +1364,7 @@ StreamSyncSummary StreamHook::sync_pending_on_main_thread() noexcept {
+ }
+ 
+ bool StreamHook::uninstall() noexcept {
+-#if VISE_VFS_STREAM_WIN64
++#if VISE_VFS_STREAM_LIVE
+     AcquireSRWLockExclusive(&g_stream_hook.admission);
+     if (g_stream_hook.owner != this) {
+         ReleaseSRWLockExclusive(&g_stream_hook.admission);
+@@ -1336,7 +1395,7 @@ bool StreamHook::uninstall() noexcept {
+ }
+ 
+ bool StreamHook::installed() const noexcept {
+-#if VISE_VFS_STREAM_WIN64
++#if VISE_VFS_STREAM_LIVE
+     return g_stream_hook.installed.load(std::memory_order_acquire);
+ #else
+     return false;
+diff --git a/plugins/vise-vfs/src/vfs_device_wrapper.hpp b/plugins/vise-vfs/src/vfs_device_wrapper.hpp
+index 14f0a39..36036fb 100644
+--- a/plugins/vise-vfs/src/vfs_device_wrapper.hpp
++++ b/plugins/vise-vfs/src/vfs_device_wrapper.hpp
+@@ -1,6 +1,7 @@
+ #pragma once
+ 
+ #include "vfs_index.hpp"
++#include "vfs_os.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -497,7 +498,7 @@ private:
+     }
+ 
+     // Slot 01 (+0x008): uint64_t OpenEx(this, const char* filename, bool readOnly, uint32_t share, uint32_t flags)
+-    static uint64_t slot_open_ex(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint64_t slot_open_ex(FiDeviceObject* self,
+                                  const char* filename,
+                                  uint8_t read_only,
+                                  uint32_t share_mode,
+@@ -508,7 +509,7 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kOpenEx]);
+         if (fn == nullptr) {
+             return ~uint64_t{0u};
+@@ -528,7 +529,7 @@ private:
+     }
+ 
+     // Slot 05 (+0x028): uint64_t OpenBulk(this, const char* filename, uint64_t* outPtr)
+-    static uint64_t slot_open_bulk(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint64_t slot_open_bulk(FiDeviceObject* self,
+                                    const char* filename,
+                                    uint64_t* out_ptr) {
+         SlotGuard guard(self);
+@@ -537,7 +538,7 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint64_t*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint64_t*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kOpenBulk]);
+         if (fn == nullptr) {
+             return ~uint64_t{0u};
+@@ -557,7 +558,7 @@ private:
+     }
+ 
+     // Slot 07 (+0x038): uint64_t CreateBulk(this, const char* filename)
+-    static uint64_t slot_create_bulk(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint64_t slot_create_bulk(FiDeviceObject* self,
+                                      const char* filename) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+@@ -565,13 +566,13 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kCreateBulk]);
+         return fn ? fn(guard.local_device(), path) : ~uint64_t{0u};
+     }
+ 
+     // Slot 08 (+0x040): uint64_t CreateEx(this, const char* filename, uint32_t share, uint32_t flags)
+-    static uint64_t slot_create_ex(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint64_t slot_create_ex(FiDeviceObject* self,
+                                    const char* filename,
+                                    uint32_t share_mode,
+                                    uint32_t flags) {
+@@ -581,26 +582,26 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*, uint32_t, uint32_t);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint32_t, uint32_t);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kCreateEx]);
+         return fn ? fn(guard.local_device(), path, share_mode, flags) : ~uint64_t{0u};
+     }
+ 
+     // Slot 23 (+0x0B8): bool Delete(this, const char* filename)
+-    static uint8_t slot_delete(FiDeviceObject* self, const char* filename) {
++    static VISE_VFS_GAME_ABI uint8_t slot_delete(FiDeviceObject* self, const char* filename) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0u;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint8_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint8_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kDelete]);
+         return fn ? fn(guard.local_device(), path) : 0u;
+     }
+ 
+     // Slot 24 (+0x0C0): bool Rename(this, const char* from, const char* to)
+-    static uint8_t slot_rename(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint8_t slot_rename(FiDeviceObject* self,
+                                const char* from_path,
+                                const char* to_path) {
+         SlotGuard guard(self);
+@@ -611,78 +612,78 @@ private:
+         std::string resolved_to;
+         const char* p_from = translate_path(guard.state(), from_path, resolved_from, false);
+         const char* p_to = translate_path(guard.state(), to_path, resolved_to, false);
+-        using Fn = uint8_t (*)(FiDeviceObject*, const char*, const char*);
++        using Fn = uint8_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kRename]);
+         return fn ? fn(guard.local_device(), p_from, p_to) : 0u;
+     }
+ 
+     // Slot 26 (+0x0D0): bool MakeDirectory(this, const char* path)
+-    static uint8_t slot_make_directory(FiDeviceObject* self, const char* path_in) {
++    static VISE_VFS_GAME_ABI uint8_t slot_make_directory(FiDeviceObject* self, const char* path_in) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0u;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), path_in, resolved, false);
+-        using Fn = uint8_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint8_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kMakeDirectory]);
+         return fn ? fn(guard.local_device(), path) : 0u;
+     }
+ 
+     // Slot 27 (+0x0D8): bool UnmakeDirectory(this, const char* path)
+-    static uint8_t slot_unmake_directory(FiDeviceObject* self, const char* path_in) {
++    static VISE_VFS_GAME_ABI uint8_t slot_unmake_directory(FiDeviceObject* self, const char* path_in) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0u;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), path_in, resolved, false);
+-        using Fn = uint8_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint8_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kUnmakeDirectory]);
+         return fn ? fn(guard.local_device(), path) : 0u;
+     }
+ 
+     // Slot 28 (+0x0E0): uint64_t GetDiskFreeSpace(this, const char* path)
+-    static uint64_t slot_disk_free_space(FiDeviceObject* self, const char* path_in) {
++    static VISE_VFS_GAME_ABI uint64_t slot_disk_free_space(FiDeviceObject* self, const char* path_in) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0u;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), path_in, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kDiskFreeSpace]);
+         return fn ? fn(guard.local_device(), path) : 0u;
+     }
+ 
+     // Slot 31 (+0x0F8): uint64_t GetFileSize(this, const char* filename)
+-    static uint64_t slot_get_file_size(FiDeviceObject* self, const char* filename) {
++    static VISE_VFS_GAME_ABI uint64_t slot_get_file_size(FiDeviceObject* self, const char* filename) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0u;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kGetFileSize]);
+         return fn ? fn(guard.local_device(), path) : 0u;
+     }
+ 
+     // Slot 33 (+0x108): uint64_t GetFileTime(this, const char* filename)
+-    static uint64_t slot_get_file_time(FiDeviceObject* self, const char* filename) {
++    static VISE_VFS_GAME_ABI uint64_t slot_get_file_time(FiDeviceObject* self, const char* filename) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0u;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kGetFileTime]);
+         return fn ? fn(guard.local_device(), path) : 0u;
+     }
+ 
+     // Slot 34 (+0x110): bool SetFileTime(this, const char* filename, uint64_t filetime)
+-    static uint8_t slot_set_file_time(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint8_t slot_set_file_time(FiDeviceObject* self,
+                                       const char* filename,
+                                       uint64_t filetime) {
+         SlotGuard guard(self);
+@@ -691,13 +692,13 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint8_t (*)(FiDeviceObject*, const char*, uint64_t);
++        using Fn = uint8_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint64_t);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kSetFileTime]);
+         return fn ? fn(guard.local_device(), path, filetime) : 0u;
+     }
+ 
+     // Slot 35 (+0x118): uint64_t FindFileBeginEx(this, const char* path, void* outData, void* filter)
+-    static uint64_t slot_find_file_begin_ex(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint64_t slot_find_file_begin_ex(FiDeviceObject* self,
+                                             const char* path_in,
+                                             void* out_data,
+                                             void* filter) {
+@@ -707,13 +708,13 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), path_in, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*, void*, void*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, void*, void*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kFindFileBeginEx]);
+         return fn ? fn(guard.local_device(), path, out_data, filter) : ~uint64_t{0u};
+     }
+ 
+     // Slot 36 (+0x120): uint64_t FindFileBegin(this, const char* path, void* outData)
+-    static uint64_t slot_find_file_begin(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint64_t slot_find_file_begin(FiDeviceObject* self,
+                                          const char* path_in,
+                                          void* out_data) {
+         SlotGuard guard(self);
+@@ -722,13 +723,13 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), path_in, resolved, false);
+-        using Fn = uint64_t (*)(FiDeviceObject*, const char*, void*);
++        using Fn = uint64_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, void*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kFindFileBegin]);
+         return fn ? fn(guard.local_device(), path, out_data) : ~uint64_t{0u};
+     }
+ 
+     // Slot 40 (+0x140): const char* FixRelativeName(this, char* dest, int destSize, const char* src)
+-    static const char* slot_fix_relative_name(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI const char* slot_fix_relative_name(FiDeviceObject* self,
+                                               char* dest,
+                                               int32_t dest_size,
+                                               const char* src) {
+@@ -746,26 +747,26 @@ private:
+             dest[len] = '\0';
+             return dest;
+         }
+-        using Fn = const char* (*)(FiDeviceObject*, char*, int32_t, const char*);
++        using Fn = const char* (VISE_VFS_GAME_ABI *)(FiDeviceObject*, char*, int32_t, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kFixRelativeName]);
+         return fn ? fn(guard.local_device(), dest, dest_size, path) : dest;
+     }
+ 
+     // Slot 45 (+0x168): uint32_t GetAttributes(this, const char* filename)
+-    static uint32_t slot_get_attributes(FiDeviceObject* self, const char* filename) {
++    static VISE_VFS_GAME_ABI uint32_t slot_get_attributes(FiDeviceObject* self, const char* filename) {
+         SlotGuard guard(self);
+         if (!guard.valid()) {
+             return 0xFFFFFFFFu;
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint32_t (*)(FiDeviceObject*, const char*);
++        using Fn = uint32_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kGetAttributes]);
+         return fn ? fn(guard.local_device(), path) : 0xFFFFFFFFu;
+     }
+ 
+     // Slot 46 (+0x170): bool SetAttributes(this, const char* filename, uint32_t attrs)
+-    static uint8_t slot_set_attributes(FiDeviceObject* self,
++    static VISE_VFS_GAME_ABI uint8_t slot_set_attributes(FiDeviceObject* self,
+                                        const char* filename,
+                                        uint32_t attrs) {
+         SlotGuard guard(self);
+@@ -774,13 +775,13 @@ private:
+         }
+         std::string resolved;
+         const char* path = translate_path(guard.state(), filename, resolved, false);
+-        using Fn = uint8_t (*)(FiDeviceObject*, const char*, uint32_t);
++        using Fn = uint8_t (VISE_VFS_GAME_ABI *)(FiDeviceObject*, const char*, uint32_t);
+         auto fn = reinterpret_cast<Fn>(guard.state()->orig_vtable[fi_slot::kSetAttributes]);
+         return fn ? fn(guard.local_device(), path, attrs) : 0u;
+     }
+ 
+     // Slot 62 (+0x1F0): const char* GetDebugName(this)
+-    static const char* slot_get_debug_name(FiDeviceObject* /*self*/) noexcept {
++    static VISE_VFS_GAME_ABI const char* slot_get_debug_name(FiDeviceObject* /*self*/) noexcept {
+         return "ViseVfs";
+     }
+ 
+diff --git a/plugins/vise-vfs/src/vfs_os.hpp b/plugins/vise-vfs/src/vfs_os.hpp
+new file mode 100644
+index 0000000..bca610b
+--- /dev/null
++++ b/plugins/vise-vfs/src/vfs_os.hpp
+@@ -0,0 +1,165 @@
++#pragma once
++
++// What the live hooks need from the operating system. Windows x64 runs the
++// game's own process; Linux x64 runs the same Windows image natively under a
++// loader (the title's code at the addresses the image asks for), so the hooks
++// are the same and only these few calls differ.
++//
++// On Linux the game's code is Windows x64 code: every function the game calls
++// here (detours, the loose device's slots) and every game function called from
++// here uses that convention, written VISE_VFS_GAME_ABI. On Windows it is the
++// default convention and the macro is empty.
++
++#include <cstddef>
++#include <cstdint>
++#include <filesystem>
++
++#if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
++#  define VISE_VFS_OS_WIN64 1
++#  define VISE_VFS_OS_LINUX64 0
++#elif defined(__linux__) && defined(__x86_64__)
++#  define VISE_VFS_OS_WIN64 0
++#  define VISE_VFS_OS_LINUX64 1
++#else
++#  define VISE_VFS_OS_WIN64 0
++#  define VISE_VFS_OS_LINUX64 0
++#endif
++
++#if VISE_VFS_OS_LINUX64
++#  define VISE_VFS_GAME_ABI __attribute__((ms_abi))
++#else
++#  define VISE_VFS_GAME_ABI
++#endif
++
++#if VISE_VFS_OS_LINUX64
++
++#include <dlfcn.h>
++#include <sys/uio.h>
++#include <time.h>
++#include <unistd.h>
++
++#include <array>
++#include <cstring>
++#include <cstdio>
++
++namespace vise_vfs::os {
++
++// Copies len bytes from this process's addr, or fails without touching dst
++// beyond what was readable: the kernel checks the pages, nothing faults.
++inline bool read_memory(uintptr_t addr, void* dst, std::size_t len) noexcept
++{
++    if (addr == 0u || len == 0u || dst == nullptr)
++        return false;
++    iovec local{dst, len};
++    iovec remote{reinterpret_cast<void*>(addr), len};
++    const ssize_t got = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
++    return got == static_cast<ssize_t>(len);
++}
++
++// Whether [addr, addr + bytes) can be read: one byte of each page it spans,
++// read in one call.
++inline bool readable(uintptr_t addr, std::size_t bytes) noexcept
++{
++    if (addr == 0u || bytes == 0u || addr + bytes < addr)
++        return false;
++    constexpr uintptr_t page = 4096u;
++    const uintptr_t first = addr & ~(page - 1u);
++    const uintptr_t last = (addr + bytes - 1u) & ~(page - 1u);
++    const std::size_t pages = static_cast<std::size_t>((last - first) / page) + 1u;
++    if (pages > 256u) {
++        // A large range: ask about it a chunk at a time.
++        for (uintptr_t p = first; p <= last; p += 256u * page) {
++            const uintptr_t lo = p < addr ? addr : p;
++            const uintptr_t hi = (p + 256u * page) < (addr + bytes) ? (p + 256u * page) : (addr + bytes);
++            if (!readable(lo, hi - lo))
++                return false;
++        }
++        return true;
++    }
++    std::array<uint8_t, 256> sink{};
++    std::array<iovec, 256> local{};
++    std::array<iovec, 256> remote{};
++    for (std::size_t i = 0; i < pages; ++i) {
++        const uintptr_t at = i == 0u ? addr : first + i * page;
++        local[i] = {&sink[i], 1u};
++        remote[i] = {reinterpret_cast<void*>(at), 1u};
++    }
++    const ssize_t got = ::process_vm_readv(::getpid(), local.data(), pages, remote.data(), pages, 0);
++    return got == static_cast<ssize_t>(pages);
++}
++
++inline uint64_t tick_ms() noexcept
++{
++    timespec ts{};
++    ::clock_gettime(CLOCK_MONOTONIC, &ts);
++    return static_cast<uint64_t>(ts.tv_sec) * 1000u + static_cast<uint64_t>(ts.tv_nsec) / 1000000u;
++}
++
++// The PE image at base: its SizeOfImage and TimeDateStamp, read from the
++// headers the loader keeps mapped.
++inline bool pe_identity(uintptr_t base, uint32_t& size_of_image, uint32_t& timestamp) noexcept
++{
++    uint16_t mz = 0u;
++    int32_t lfanew = 0;
++    if (!read_memory(base, &mz, sizeof(mz)) || mz != 0x5A4Du ||
++        !read_memory(base + 0x3Cu, &lfanew, sizeof(lfanew)) || lfanew <= 0 || lfanew > 0x4000)
++        return false;
++    const uintptr_t nt = base + static_cast<uintptr_t>(lfanew);
++    uint32_t signature = 0u;
++    uint16_t magic = 0u;
++    if (!read_memory(nt, &signature, sizeof(signature)) || signature != 0x00004550u ||
++        !read_memory(nt + 24u, &magic, sizeof(magic)) || magic != 0x20Bu)
++        return false;
++    // FileHeader.TimeDateStamp at +8, OptionalHeader.SizeOfImage at +24 +56.
++    return read_memory(nt + 8u, &timestamp, sizeof(timestamp)) &&
++           read_memory(nt + 24u + 56u, &size_of_image, sizeof(size_of_image));
++}
++
++// The base of a mapped PE image matching size and stamp: the usual base first,
++// then every mapping's start.
++inline uintptr_t find_image(uint32_t size_of_image, uint32_t timestamp) noexcept
++{
++    const auto matches = [&](uintptr_t base) noexcept {
++        uint32_t size = 0u, stamp = 0u;
++        return pe_identity(base, size, stamp) && size == size_of_image && stamp == timestamp;
++    };
++    constexpr uintptr_t kDefaultBase = 0x140000000ULL;
++    if (matches(kDefaultBase))
++        return kDefaultBase;
++    std::FILE* f = std::fopen("/proc/self/maps", "re");
++    if (f == nullptr)
++        return 0u;
++    uintptr_t found = 0u;
++    char line[512];
++    while (found == 0u && std::fgets(line, sizeof(line), f) != nullptr) {
++        unsigned long long lo = 0u, hi = 0u;
++        char perms[5] = {};
++        if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) == 3 && perms[0] == 'r' &&
++            matches(static_cast<uintptr_t>(lo)))
++            found = static_cast<uintptr_t>(lo);
++    }
++    std::fclose(f);
++    return found;
++}
++
++// Keeps the shared object holding address loaded for the life of the process,
++// as GetModuleHandleEx(PIN) does: the game may still be inside its code.
++inline bool pin_module_of(const void* address) noexcept
++{
++    Dl_info info{};
++    if (::dladdr(address, &info) == 0 || info.dli_fname == nullptr)
++        return false;
++    return ::dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
++}
++
++inline std::filesystem::path module_dir_of(const void* address)
++{
++    Dl_info info{};
++    if (::dladdr(address, &info) == 0 || info.dli_fname == nullptr)
++        return std::filesystem::current_path();
++    return std::filesystem::path(info.dli_fname).parent_path();
++}
++
++} // namespace vise_vfs::os
++
++#endif
+diff --git a/plugins/vise-vfs/tests/vfs_tests.cpp b/plugins/vise-vfs/tests/vfs_tests.cpp
+index e821cb9..f379012 100644
+--- a/plugins/vise-vfs/tests/vfs_tests.cpp
++++ b/plugins/vise-vfs/tests/vfs_tests.cpp
+@@ -236,12 +236,12 @@ struct MockLocalRecorder {
+ 
+ MockLocalRecorder g_mock{};
+ 
+-uint64_t mock_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, uint32_t, uint32_t) {
++VISE_VFS_GAME_ABI uint64_t mock_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, uint32_t, uint32_t) {
+     g_mock.last_open_path = path ? path : "";
+     return 0x1234u;
+ }
+ 
+-uint64_t mock_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* out_ptr) {
++VISE_VFS_GAME_ABI uint64_t mock_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* out_ptr) {
+     g_mock.last_bulk_path = path ? path : "";
+     if (out_ptr != nullptr) {
+         *out_ptr = 0u;
+@@ -249,28 +249,28 @@ uint64_t mock_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* o
+     return 0x5678u;
+ }
+ 
+-int32_t mock_read(vise_vfs::FiDeviceObject*, uint64_t handle, void*, int32_t count) {
++VISE_VFS_GAME_ABI int32_t mock_read(vise_vfs::FiDeviceObject*, uint64_t handle, void*, int32_t count) {
+     ++g_mock.handle_read_calls;
+     return (handle == 0x1234u) ? count : -1;
+ }
+ 
+-uint8_t mock_rename(vise_vfs::FiDeviceObject*, const char* from, const char* to) {
++VISE_VFS_GAME_ABI uint8_t mock_rename(vise_vfs::FiDeviceObject*, const char* from, const char* to) {
+     g_mock.last_rename_from = from ? from : "";
+     g_mock.last_rename_to = to ? to : "";
+     return 1u;
+ }
+ 
+-uint64_t mock_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
++VISE_VFS_GAME_ABI uint64_t mock_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
+     g_mock.last_size_path = path ? path : "";
+     return 4096u;
+ }
+ 
+-uint32_t mock_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
++VISE_VFS_GAME_ABI uint32_t mock_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
+     g_mock.last_attr_path = path ? path : "";
+     return 0x20u; // FILE_ATTRIBUTE_ARCHIVE
+ }
+ 
+-const char* mock_fix_relative_name(vise_vfs::FiDeviceObject*, char* dest, int32_t dest_size, const char* src) {
++VISE_VFS_GAME_ABI const char* mock_fix_relative_name(vise_vfs::FiDeviceObject*, char* dest, int32_t dest_size, const char* src) {
+     ++g_mock.fix_rel_calls;
+     if (dest != nullptr && dest_size > 0 && src != nullptr) {
+         std::snprintf(dest, static_cast<std::size_t>(dest_size), "NATIVE:%s", src);
+@@ -278,11 +278,11 @@ const char* mock_fix_relative_name(vise_vfs::FiDeviceObject*, char* dest, int32_
+     return dest;
+ }
+ 
+-const char* mock_debug_name(vise_vfs::FiDeviceObject*) {
++VISE_VFS_GAME_ABI const char* mock_debug_name(vise_vfs::FiDeviceObject*) {
+     return "Local";
+ }
+ 
+-uint64_t mock_stub_slot(vise_vfs::FiDeviceObject*) {
++VISE_VFS_GAME_ABI uint64_t mock_stub_slot(vise_vfs::FiDeviceObject*) {
+     return 0u;
+ }
+ 
+@@ -322,19 +322,19 @@ void test_loose_device_vtable_routing() {
+     check(dev != nullptr && dev->vtable != nullptr, "wrapped device has valid vtable");
+ 
+     // Debug name returns "ViseVfs"
+-    using DebugNameFn = const char* (*)(vise_vfs::FiDeviceObject*);
++    using DebugNameFn = const char* (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*);
+     auto get_name = reinterpret_cast<DebugNameFn>(dev->vtable[vise_vfs::fi_slot::kGetDebugName]);
+     check(std::strcmp(get_name(dev), "ViseVfs") == 0, "GetDebugName returns ViseVfs");
+ 
+     // GetAttributes rewrites path
+-    using GetAttrFn = uint32_t (*)(vise_vfs::FiDeviceObject*, const char*);
++    using GetAttrFn = uint32_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*);
+     auto get_attr = reinterpret_cast<GetAttrFn>(dev->vtable[vise_vfs::fi_slot::kGetAttributes]);
+     check(get_attr(dev, "COMMON:\\data\\handling.meta") == 0x20u &&
+               g_mock.last_attr_path == "F:/mods/common/data/handling.meta",
+           "GetAttributes rewrote VFS path to local override");
+ 
+     // OpenEx rewrites path + invokes redirect logger
+-    using OpenExFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
++    using OpenExFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
+     auto open_ex = reinterpret_cast<OpenExFn>(dev->vtable[vise_vfs::fi_slot::kOpenEx]);
+     const uint64_t handle = open_ex(dev, "common:/data/handling.meta", 1u, 3u, 0x80u);
+     check(handle == 0x1234u &&
+@@ -344,7 +344,7 @@ void test_loose_device_vtable_routing() {
+           "OpenEx rewrote path and fired redirect log callback");
+ 
+     // Handle-based Read inherits mock_read directly!
+-    using ReadFn = int32_t (*)(vise_vfs::FiDeviceObject*, uint64_t, void*, int32_t);
++    using ReadFn = int32_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, uint64_t, void*, int32_t);
+     auto read_fn = reinterpret_cast<ReadFn>(dev->vtable[vise_vfs::fi_slot::kRead]);
+     check(dev->vtable[vise_vfs::fi_slot::kRead] == local_vt[vise_vfs::fi_slot::kRead] &&
+               read_fn(dev, handle, nullptr, 512) == 512 &&
+@@ -352,7 +352,7 @@ void test_loose_device_vtable_routing() {
+           "Read slot inherited verbatim from fiDeviceLocal");
+ 
+     // OpenBulk rewrites path
+-    using OpenBulkFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*, uint64_t*);
++    using OpenBulkFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*, uint64_t*);
+     auto open_bulk = reinterpret_cast<OpenBulkFn>(dev->vtable[vise_vfs::fi_slot::kOpenBulk]);
+     uint64_t ptr = 99u;
+     check(open_bulk(dev, "common:/data/handling.meta", &ptr) == 0x5678u &&
+@@ -361,7 +361,7 @@ void test_loose_device_vtable_routing() {
+           "OpenBulk rewrote path cleanly");
+ 
+     // Rename rewrites both source and destination paths
+-    using RenameFn = uint8_t (*)(vise_vfs::FiDeviceObject*, const char*, const char*);
++    using RenameFn = uint8_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*, const char*);
+     auto rename_fn = reinterpret_cast<RenameFn>(dev->vtable[vise_vfs::fi_slot::kRename]);
+     check(rename_fn(dev, "common:/data/handling.meta", "common:/data/handling.bak") == 1u &&
+               g_mock.last_rename_from == "F:/mods/common/data/handling.meta" &&
+@@ -369,7 +369,7 @@ void test_loose_device_vtable_routing() {
+           "Rename rewrote both paths");
+ 
+     // FixRelativeName copies resolved local path into caller buffer
+-    using FixRelFn = const char* (*)(vise_vfs::FiDeviceObject*, char*, int32_t, const char*);
++    using FixRelFn = const char* (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, char*, int32_t, const char*);
+     auto fix_rel = reinterpret_cast<FixRelFn>(dev->vtable[vise_vfs::fi_slot::kFixRelativeName]);
+     char dest[128]{};
+     const char* fixed = fix_rel(dev, dest, static_cast<int32_t>(sizeof(dest)), "common:/data/handling.meta");
+@@ -382,7 +382,7 @@ void test_loose_device_vtable_routing() {
+           "FixRelativeName delegates non-overridden path to native fiDeviceLocal");
+ 
+     // GetFileSize rewrites path and passes through non-overridden path unchanged
+-    using GetSizeFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*);
++    using GetSizeFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*);
+     auto get_size = reinterpret_cast<GetSizeFn>(dev->vtable[vise_vfs::fi_slot::kGetFileSize]);
+     check(get_size(dev, "common:/data/handling.meta") == 4096u &&
+               g_mock.last_size_path == "F:/mods/common/data/handling.meta",
+@@ -1362,7 +1362,7 @@ struct StressMockState {
+ 
+ StressMockState g_stress{};
+ 
+-uint64_t stress_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, uint32_t, uint32_t) {
++VISE_VFS_GAME_ABI uint64_t stress_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, uint32_t, uint32_t) {
+     if (path == nullptr || std::strcmp(path, "F:/mods/common/data/handling.meta") != 0) {
+         g_stress.bad_path_seen.fetch_add(1u, std::memory_order_relaxed);
+     }
+@@ -1370,7 +1370,7 @@ uint64_t stress_open_ex(vise_vfs::FiDeviceObject*, const char* path, uint8_t, ui
+     return 0x1234u;
+ }
+ 
+-uint64_t stress_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* out_ptr) {
++VISE_VFS_GAME_ABI uint64_t stress_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t* out_ptr) {
+     if (path == nullptr || std::strcmp(path, "F:/mods/common/data/handling.meta") != 0) {
+         g_stress.bad_path_seen.fetch_add(1u, std::memory_order_relaxed);
+     }
+@@ -1381,7 +1381,7 @@ uint64_t stress_open_bulk(vise_vfs::FiDeviceObject*, const char* path, uint64_t*
+     return 0x5678u;
+ }
+ 
+-uint64_t stress_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
++VISE_VFS_GAME_ABI uint64_t stress_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
+     {
+         std::unique_lock<std::mutex> lock(g_stress.gate_mutex);
+         if (g_stress.gate_enabled) {
+@@ -1399,11 +1399,11 @@ uint64_t stress_get_file_size(vise_vfs::FiDeviceObject*, const char* path) {
+     return 4096u;
+ }
+ 
+-uint64_t stress_get_file_size_alt(vise_vfs::FiDeviceObject*, const char*) {
++VISE_VFS_GAME_ABI uint64_t stress_get_file_size_alt(vise_vfs::FiDeviceObject*, const char*) {
+     return 9999u;
+ }
+ 
+-uint32_t stress_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
++VISE_VFS_GAME_ABI uint32_t stress_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
+     if (path == nullptr || std::strcmp(path, "F:/mods/common/data/handling.meta") != 0) {
+         g_stress.bad_path_seen.fetch_add(1u, std::memory_order_relaxed);
+     }
+@@ -1411,7 +1411,7 @@ uint32_t stress_get_attributes(vise_vfs::FiDeviceObject*, const char* path) {
+     return 0x20u;
+ }
+ 
+-uint8_t stress_rename(vise_vfs::FiDeviceObject*, const char* from, const char* to) {
++VISE_VFS_GAME_ABI uint8_t stress_rename(vise_vfs::FiDeviceObject*, const char* from, const char* to) {
+     if (from == nullptr || to == nullptr ||
+         std::strcmp(from, "F:/mods/common/data/handling.meta") != 0 ||
+         std::strcmp(to, "F:/mods/common/data/handling.bak") != 0) {
+@@ -1421,7 +1421,7 @@ uint8_t stress_rename(vise_vfs::FiDeviceObject*, const char* from, const char* t
+     return 1u;
+ }
+ 
+-const char* stress_fix_relative_name(vise_vfs::FiDeviceObject*,
++VISE_VFS_GAME_ABI const char* stress_fix_relative_name(vise_vfs::FiDeviceObject*,
+                                      char* dest,
+                                      int32_t dest_size,
+                                      const char* src) {
+@@ -1513,12 +1513,12 @@ void test_loose_device_concurrent_bind_unbind() {
+     check(loose.is_bound(), "stress: is_bound() true after bind");
+ 
+     auto* dev = loose.as_device();
+-    using OpenExFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
+-    using OpenBulkFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*, uint64_t*);
+-    using GetSizeFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*);
+-    using GetAttrFn = uint32_t (*)(vise_vfs::FiDeviceObject*, const char*);
+-    using RenameFn = uint8_t (*)(vise_vfs::FiDeviceObject*, const char*, const char*);
+-    using FixRelFn = const char* (*)(vise_vfs::FiDeviceObject*, char*, int32_t, const char*);
++    using OpenExFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*, uint8_t, uint32_t, uint32_t);
++    using OpenBulkFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*, uint64_t*);
++    using GetSizeFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*);
++    using GetAttrFn = uint32_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*);
++    using RenameFn = uint8_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*, const char*);
++    using FixRelFn = const char* (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, char*, int32_t, const char*);
+ 
+     auto open_ex = reinterpret_cast<OpenExFn>(dev->vtable[vise_vfs::fi_slot::kOpenEx]);
+     auto get_size = reinterpret_cast<GetSizeFn>(dev->vtable[vise_vfs::fi_slot::kGetFileSize]);
+@@ -2248,7 +2248,7 @@ void test_shutdown_runtime_leaks_on_drain_timeout() {
+     vise_vfs::LooseFileDevice loose;
+     check(loose.bind(&mock_local, &rt->index), "shutdown: wrapper bound to runtime index");
+ 
+-    using GetSizeFn = uint64_t (*)(vise_vfs::FiDeviceObject*, const char*);
++    using GetSizeFn = uint64_t (VISE_VFS_GAME_ABI *)(vise_vfs::FiDeviceObject*, const char*);
+     auto* dev = loose.as_device();
+     auto get_size = reinterpret_cast<GetSizeFn>(dev->vtable[vise_vfs::fi_slot::kGetFileSize]);
+ 

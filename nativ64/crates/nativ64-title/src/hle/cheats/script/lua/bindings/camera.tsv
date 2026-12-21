@@ -1,0 +1,7 @@
+name	id	args	ret	convert	params	doc
+position	f467a691a6acdfdf	-	v+	-	-	World position of the game camera
+relative_heading	fb7667553b540ac9	-	f	degrees	-	Heading of the game camera relative to the player in degrees; positive is left
+relative_pitch	57fc07d866552144	-	f	degrees	-	Pitch of the game camera relative to the player in degrees; positive is up
+rendered_fov	e1af7095fb508868	-	f	-	-	Field of view in degrees of the camera that renders, a script camera included
+reset_relative_heading	4afc387aa4203167	-	-	-	-	Turn the game camera back behind the player; relative_heading then falls to near 0
+reset_relative_pitch	57a5a5f896d33466	-	-	-	-	Tilt the game camera back to level; relative_pitch then falls to near 0

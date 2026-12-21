@@ -1,0 +1,13 @@
+# Serial piece S7: the ray-intersection unit (design 8a; native/areas/graphics/q71-ray-intersection.md).
+# name	exactness
+# Decisions:
+# - The unit's arithmetic (binary32 rounded toward zero, denormals flushed, an overflow to the largest value, no fused
+#   operations) is done in integer operations, so that every device gives the Radeon's bits whatever its own rounding,
+#   denormal mode or fused multiply. The model and its measurements are native/shader/sim/bvh.py.
+# - Every NaN the unit makes is 0xffc00000, as the Radeon's: it shows as -inf in a triangle's miss, so it is exact.
+# - A node is read only when its type reads one (6 and 7 return ~0); a box of f32 bounds reads 128 bytes, any other
+#   node 64. A descriptor whose base the host did not write looks the node up in the range table (design 5.13).
+# - Not established (not reproduced, no game data reaches it): which of two zero edges owns a vertex when the sheared
+#   coordinates are 2^100 or more (7 of 37,440 recorded cases).
+image_bvh_intersect_ray	exact
+image_bvh64_intersect_ray	exact

@@ -1,0 +1,113 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Converts RAGE's pre-HUD linear AP1 HDR intermediate (*0x147665c98, R11G11B10_FLOAT) into a PQ ST.2084 Rec.2020
+// HUD-less guide (fg_hudless_, A2B10G10R10_UNORM_PACK32) for DLSS 4 Frame Generation / Multi-Frame Generation.
+// Analytic math matches game shader 25526 (PS_BlitHDRACES_8811c139_Wrapped, pass 0xbf, 0x142618030 / 0x14011fdf0).
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_src;
+layout(set = 0, binding = 1, rgb10_a2) uniform writeonly image2D u_dst;
+
+layout(push_constant) uniform HdrHudlessPush {
+    uint dst_w;
+    uint dst_h;
+    int src_left;
+    int src_top;
+    int src_right;
+    int src_bottom;
+    float peak_nits;         // b26+0x54: (float)*(uint32_t*)0x149162c68 (default 1000.0)
+    float knee_ratio;        // b26+0x5c: *(float*)0x149162c40 (default 0.9)
+    float rolloff;           // b26+0x60: *(float*)0x149162c44 (default 0.5)
+    float black_pt;          // b26+0x78: *(float*)0x149162c7c (default 0.0)
+    float paper_white_scale; // b26+0x8c: *(float*)0x149162cc0 (grcHdr_GetPaperWhiteScale, default 1.0)
+    // b26+0x94: *(float*)0x149162c74 (g_gfxHdrPaperWhiteFraction via grcHdr_GetPaperWhiteFraction).
+    // Shader 25526 (PS_BlitHDRACES_8811c139) reads b26+0x94 (v76 -> v120), NOT b26+0x90 (0x149162c8c gfx_hdr_contrast).
+    float contrast;
+    // t272+0x00..0x20: 3x3 XYZ -> Display Primaries (Rec.2020 D65, row-major)
+    float m00, m01, m02;
+    float m10, m11, m12;
+    float m20, m21, m22;
+    uint d60_to_d65; // t272+0x5c: 1 in HDR10 PQ mode (sub_1401201e0)
+}
+pc;
+
+vec3 sample_src(ivec2 dst_xy, ivec2 src_dim) {
+    int rw = max(1, pc.src_right - pc.src_left);
+    int rh = max(1, pc.src_bottom - pc.src_top);
+    if (rw == int(pc.dst_w) && rh == int(pc.dst_h)) {
+        ivec2 p = clamp(ivec2(pc.src_left, pc.src_top) + dst_xy, ivec2(0), src_dim - ivec2(1));
+        return texelFetch(u_src, p, 0).rgb;
+    }
+    vec2 fx = vec2(pc.src_left, pc.src_top) + (vec2(dst_xy) + vec2(0.5)) * (vec2(rw, rh) / vec2(pc.dst_w, pc.dst_h)) -
+              vec2(0.5);
+    ivec2 lo = ivec2(floor(fx));
+    vec2 frac = clamp(fx - vec2(lo), vec2(0.0), vec2(1.0));
+    ivec2 mn = clamp(ivec2(pc.src_left, pc.src_top), ivec2(0), src_dim - ivec2(1));
+    ivec2 mx = clamp(ivec2(pc.src_right - 1, pc.src_bottom - 1), mn, src_dim - ivec2(1));
+    ivec2 p00 = clamp(lo, mn, mx);
+    ivec2 p10 = clamp(lo + ivec2(1, 0), mn, mx);
+    ivec2 p01 = clamp(lo + ivec2(0, 1), mn, mx);
+    ivec2 p11 = clamp(lo + ivec2(1, 1), mn, mx);
+    vec3 c00 = texelFetch(u_src, p00, 0).rgb;
+    vec3 c10 = texelFetch(u_src, p10, 0).rgb;
+    vec3 c01 = texelFetch(u_src, p01, 0).rgb;
+    vec3 c11 = texelFetch(u_src, p11, 0).rgb;
+    return mix(mix(c00, c10, frac.x), mix(c01, c11, frac.x), frac.y);
+}
+
+vec3 st2084_oetf(vec3 lin_nits) {
+    vec3 y = pow(max(lin_nits, vec3(0.0)) * 9.99999975e-5, vec3(0.159301758));
+    vec3 num = 0.8359375 + 18.8515625 * y;
+    vec3 den = 1.0 + 18.6875 * y;
+    return clamp(pow(num / den, vec3(78.84375)), vec3(0.0), vec3(1.0));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_w || gid.y >= pc.dst_h)
+        return;
+
+    ivec2 src_dim = textureSize(u_src, 0);
+    if (src_dim.x <= 0 || src_dim.y <= 0) {
+        imageStore(u_dst, ivec2(gid), vec4(0.0, 0.0, 0.0, 1.0));
+        return;
+    }
+
+    vec3 rgb = sample_src(ivec2(gid), src_dim);
+    if (any(isnan(rgb)) || any(isinf(rgb)))
+        rgb = vec3(0.0);
+
+    // 1. Paper-white scale, black-point offset, and contrast (shader 25526 v170/v176/v183).
+    vec3 c = max(vec3(0.0), pc.contrast * (pc.paper_white_scale * rgb - vec3(pc.black_pt)) + vec3(pc.black_pt));
+
+    // 2. AP1 luminance shoulder rolloff above peak_nits * knee_ratio (shader 25526 v220..v318).
+    float luma = 0.272228718 * c.r + 0.674081683 * c.g + 0.0536895208 * c.b;
+    float knee = pc.peak_nits * pc.knee_ratio;
+    float over = max(0.0, luma - knee);
+    float denom = 1.0 + (over / max(9.99999997e-7, pc.peak_nits - knee)) * pc.rolloff;
+    float scale = (over / denom + min(luma, knee)) / max(9.99999997e-7, luma);
+    c *= scale;
+
+    // 3. AP1 -> CIE XYZ (D60) (shader 25526 v369/v376/v384).
+    float X = 0.662454128 * c.r + 0.134004205 * c.g + 0.156187683 * c.b;
+    float Y = 0.272228718 * c.r + 0.674081683 * c.g + 0.0536895208 * c.b;
+    float Z = -0.00557465991 * c.r + 0.00406072987 * c.g + 1.01033902 * c.b;
+
+    // 4. Optional D60 -> D65 Bradford chromatic adaptation (shader 25526 v438/v446/v454).
+    if (pc.d60_to_d65 != 0u) {
+        float Xd = 0.987223983 * X - 0.00611326983 * Y + 0.0159533005 * Z;
+        float Yd = -0.00759836007 * X + 1.00186002 * Y + 0.0053300201 * Z;
+        float Zd = 0.00307257008 * X - 0.00509594986 * Y + 1.08168006 * Z;
+        X = Xd;
+        Y = Yd;
+        Z = Zd;
+    }
+
+    // 5. CIE XYZ -> Display primaries (Rec.2020) + ST.2084 PQ OETF (shader 25526 block_bb16).
+    vec3 rec2020 = vec3(pc.m00 * X + pc.m01 * Y + pc.m02 * Z,
+                        pc.m10 * X + pc.m11 * Y + pc.m12 * Z,
+                        pc.m20 * X + pc.m21 * Y + pc.m22 * Z);
+    vec3 pq = st2084_oetf(rec2020);
+    imageStore(u_dst, ivec2(gid), vec4(pq, 1.0));
+}

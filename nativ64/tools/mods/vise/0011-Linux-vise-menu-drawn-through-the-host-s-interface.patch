@@ -1,0 +1,1990 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 19:43:21 +0000
+Subject: [PATCH 11/11] Linux: vise-menu, drawn through the host's interface
+
+libvise-menu.so: the menu as on Windows, with OverlayVkx in place of the DX12
+and D3D11 overlays. At each present the core calls it (vise_core_set_frame_hook)
+inside the host's frame: a Dear ImGui of the plugin's own lays the menu out at
+1080 lines (glyphs rasterised at the output's density) and its triangles go to
+the host's draw_lists, textured by canvases (font atlas, pictures). Keys come
+from the host through vise_core_set_key_hook (kept while the menu is open, and
+its toggle keys); the controller is the host's (vise_core_get_pad); an open menu
+keeps its keys and buttons from the game (vise_core_set_menu_capture).
+
+platform_windows.hpp answers the menu's Windows calls on Linux (keys from the
+host, the core's win32_shim_linux for memory and PE, UTF-8 paths, the user's
+data folder for %LOCALAPPDATA%). Its direct game calls now use the game's ABI.
+Not on Linux yet: Fast Run (thread freeze + unwind tables), menu sounds,
+CJK glyph fallback, rumble. The DevBridge state export is Windows only.
+
+Core: the host's table may carry draw_lists; frame and key hooks, the
+controller, menu capture and vise_core_menu_open for the host.
+---
+ core/include/vise/core_runtime.h              |  52 ++
+ core/src/core_dll.cpp                         | 106 ++++-
+ plugins/CMakeLists.txt                        |   2 +-
+ plugins/vise-menu/CMakeLists.txt              |  68 +++
+ plugins/vise-menu/src/linux_host.hpp          |  58 +++
+ plugins/vise-menu/src/luau_script_manager.hpp |   1 +
+ plugins/vise-menu/src/menu_i18n.cpp           |   1 +
+ plugins/vise-menu/src/menu_overlay.cpp        |   4 +-
+ plugins/vise-menu/src/menu_overlay.hpp        |  43 ++
+ plugins/vise-menu/src/menu_settings.hpp       |   7 +
+ plugins/vise-menu/src/mission_replay.cpp      |   1 +
+ plugins/vise-menu/src/overlay_vkx.cpp         | 443 ++++++++++++++++++
+ plugins/vise-menu/src/overlay_vkx.hpp         |  70 +++
+ plugins/vise-menu/src/platform_windows.hpp    | 419 +++++++++++++++++
+ plugins/vise-menu/src/plugin_entry.cpp        |  13 +-
+ .../vise-menu/src/plugin_menu_registry.hpp    |   4 +
+ plugins/vise-menu/src/preview_paths.hpp       |   2 +-
+ plugins/vise-menu/src/scarlett_runtime.cpp    |  76 +--
+ plugins/vise-menu/src/trainer.cpp             |  11 +-
+ plugins/vise-menu/src/training_levels.cpp     |   1 +
+ plugins/vise-menu/src/ttpf.cpp                |   1 +
+ plugins/vise-menu/src/vehicle_handling.cpp    |  12 +-
+ tests/fuzz/CMakeLists.txt                     |   1 +
+ 23 files changed, 1336 insertions(+), 60 deletions(-)
+ create mode 100644 plugins/vise-menu/src/linux_host.hpp
+ create mode 100644 plugins/vise-menu/src/overlay_vkx.cpp
+ create mode 100644 plugins/vise-menu/src/overlay_vkx.hpp
+ create mode 100644 plugins/vise-menu/src/platform_windows.hpp
+
+diff --git a/core/include/vise/core_runtime.h b/core/include/vise/core_runtime.h
+index 893cc43..b55a902 100644
+--- a/core/include/vise/core_runtime.h
++++ b/core/include/vise/core_runtime.h
+@@ -109,6 +109,58 @@ VISE_CORE_API int VISE_CALL vise_core_input_capture(void);
+ VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t bridge_size);
+ VISE_CORE_API int VISE_CALL vise_core_overlay_frame(int overlay_open);
+ VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_t modifiers);
++
++/* Linux: what a plugin with its own Dear ImGui (vise-menu) needs from the host.
++ *
++ * The host's table may go past vise_luau_ui_bridge_v1 with one more function,
++ * draw_lists: triangles laid out by the caller (ImDrawVert's layout, 16-bit
++ * indices), each command textured by a canvas of the table's create_canvas and
++ * clipped to a rectangle in the output's pixels, drawn over everything else that
++ * frame. vise_core_get_ui_bridge copies it when asked for that many bytes (the
++ * copy's size says what the host gave).
++ *
++ * vise_core_set_frame_hook: called at each present, on the drawing thread, before
++ * the plugins' UI (overlay_open as the host passed it, the output's size); the
++ * table's functions work inside it. NULL removes it, waiting for a call running.
++ * vise_core_set_key_hook: each key the host sends, first; nonzero keeps it from
++ * the other plugins and the game (vise_core_overlay_key then returns 2). NULL
++ * removes it.
++ *
++ * vise_core_set_pad: the controller the host reads for the game (XInput's
++ * button bits and ranges), at each change; vise_core_get_pad copies the last one
++ * (0 before any). vise_core_set_menu_capture: a menu that is open asks for the
++ * keyboard (keys) and for the controller's `pad_buttons` (XInput bits; with
++ * sticks nonzero, the sticks and triggers too) to be kept from the game;
++ * vise_core_pad_capture reads the buttons and vise_core_input_capture includes
++ * the keyboard. vise_core_menu_open reads vise_core_set_menu_open. */
++typedef struct vise_ui_vertex_v1 {
++    float x, y, u, v;
++    uint32_t rgba;
++} vise_ui_vertex_v1;
++typedef struct vise_ui_draw_cmd_v1 {
++    float clip[4];
++    uint32_t canvas_id;
++    uint32_t first_index, index_count;
++    uint32_t vertex_offset;
++} vise_ui_draw_cmd_v1;
++typedef int (*vise_ui_draw_lists_fn)(void* ctx, const vise_ui_vertex_v1* vertices, uint32_t vertex_count,
++                                     const uint16_t* indices, uint32_t index_count,
++                                     const vise_ui_draw_cmd_v1* cmds, uint32_t cmd_count);
++typedef void (*vise_core_frame_fn)(void* user, int overlay_open, float width, float height);
++typedef int (*vise_core_key_fn)(void* user, uint32_t vk, int down, uint32_t modifiers);
++typedef struct vise_core_pad_v1 {
++    uint32_t size;
++    uint32_t buttons;              /* XINPUT_GAMEPAD_* bits */
++    uint8_t left_trigger, right_trigger;
++    int16_t left_x, left_y, right_x, right_y;
++} vise_core_pad_v1;
++VISE_CORE_API int VISE_CALL vise_core_set_frame_hook(vise_core_frame_fn fn, void* user);
++VISE_CORE_API int VISE_CALL vise_core_set_key_hook(vise_core_key_fn fn, void* user);
++VISE_CORE_API void VISE_CALL vise_core_set_pad(const vise_core_pad_v1* pad);
++VISE_CORE_API int VISE_CALL vise_core_get_pad(vise_core_pad_v1* out);
++VISE_CORE_API void VISE_CALL vise_core_set_menu_capture(int keys, uint32_t pad_buttons, int sticks);
++VISE_CORE_API uint32_t VISE_CALL vise_core_pad_capture(int* sticks);
++VISE_CORE_API int VISE_CALL vise_core_menu_open(void);
+ #endif
+ 
+ /* Copies the game UI table (vise_gameui_api_v1, <vise/game_ui.hpp>) that
+diff --git a/core/src/core_dll.cpp b/core/src/core_dll.cpp
+index 4fe583f..81605ec 100644
+--- a/core/src/core_dll.cpp
++++ b/core/src/core_dll.cpp
+@@ -241,7 +241,20 @@ std::atomic<bool> g_external_menu_open{false};
+ // The overlay host on Linux (see overlay_frame): its draw table, given once; the core its calls
+ // reach, set while plugins are loaded; and whether a plugin holds the keyboard.
+ vise_luau_ui_bridge_v1 g_ui_bridge{};
++vise_ui_draw_lists_fn g_ui_draw_lists = nullptr; // past the bridge, when the host gave it
++uint32_t g_ui_host_size = 0u;
+ std::atomic<bool> g_ui_bridge_set{false};
++// A plugin's own frame and keys (vise-menu), and the controller the host reads.
++vise_core_frame_fn g_frame_hook = nullptr;
++void* g_frame_hook_user = nullptr;
++vise_core_key_fn g_key_hook = nullptr;
++void* g_key_hook_user = nullptr;
++std::mutex g_pad_mutex;
++vise_core_pad_v1 g_pad{};
++bool g_pad_given = false;
++std::atomic<int> g_menu_capture_keys{0};
++std::atomic<uint32_t> g_menu_capture_pad{0u};
++std::atomic<int> g_menu_capture_sticks{0};
+ std::mutex g_overlay_mutex;
+ std::atomic<vise::offline::Core*> g_overlay_core{nullptr};
+ std::atomic<int> g_input_capture{0};
+@@ -9334,9 +9347,15 @@ int overlay_frame(int overlay_open)
+     std::unique_lock<std::mutex> lock(g_overlay_mutex, std::try_to_lock);
+     if (!lock.owns_lock())
+         return 0;
++    if (g_frame_hook != nullptr) {
++        float w = 0.0f, h = 0.0f;
++        if (g_ui_bridge.get_viewport_size)
++            g_ui_bridge.get_viewport_size(g_ui_bridge.ctx, &w, &h);
++        g_frame_hook(g_frame_hook_user, overlay_open, w, h);
++    }
+     auto* core = g_overlay_core.load(std::memory_order_acquire);
+     if (core == nullptr)
+-        return 0;
++        return 1;
+     if (overlay_open != 0 && core->ui_count() > 0u && g_ui_bridge.begin_window &&
+         g_ui_bridge.end_window) {
+         // Like the "Registered UI Tabs" list of the Windows status window.
+@@ -9369,6 +9388,9 @@ int overlay_frame(int overlay_open)
+ int overlay_key(uint32_t vk, int down, uint32_t modifiers)
+ {
+     std::lock_guard<std::mutex> lock(g_overlay_mutex);
++    if (g_key_hook != nullptr && g_key_hook(g_key_hook_user, vk, down, modifiers) != 0)
++        return 2; // kept by the key hook (vise-menu): not the game's
++
+     auto* core = g_overlay_core.load(std::memory_order_acquire);
+     if (core == nullptr || core->key_count() == 0u)
+         return 0;
+@@ -9570,11 +9592,14 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
+     // The host's table (vise_core_set_ui_bridge), once it gave one.
+     if (!g_ui_bridge.size || !g_ui_bridge_set.load(std::memory_order_acquire))
+         return 0;
+-    vise_luau_ui_bridge_v1 bridge = g_ui_bridge;
+-    const uint32_t copy_size =
+-        bridge_size < sizeof(bridge) ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
+-    bridge.size = copy_size;
+-    std::memcpy(out_bridge, &bridge, copy_size);
++    struct {
++        vise_luau_ui_bridge_v1 bridge;
++        vise_ui_draw_lists_fn draw_lists;
++    } host{g_ui_bridge, g_ui_draw_lists};
++    static_assert(offsetof(decltype(host), draw_lists) == sizeof(vise_luau_ui_bridge_v1));
++    const uint32_t copy_size = bridge_size < g_ui_host_size ? bridge_size : g_ui_host_size;
++    host.bridge.size = copy_size;
++    std::memcpy(out_bridge, &host, copy_size);
+     return 1;
+ #elif defined(_WIN32)
+     auto bridge = vise::core::make_imgui_ui_draw_bridge();
+@@ -9614,6 +9639,13 @@ VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t
+         return 0;
+     std::memcpy(&g_ui_bridge, bridge, sizeof(vise_luau_ui_bridge_v1));
+     g_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
++    g_ui_host_size = static_cast<uint32_t>(sizeof(vise_luau_ui_bridge_v1));
++    if (bridge_size >= sizeof(vise_luau_ui_bridge_v1) + sizeof(void*)) {
++        std::memcpy(&g_ui_draw_lists, static_cast<const uint8_t*>(bridge) + sizeof(vise_luau_ui_bridge_v1),
++                    sizeof(void*));
++        if (g_ui_draw_lists != nullptr)
++            g_ui_host_size += static_cast<uint32_t>(sizeof(void*));
++    }
+     g_ui_bridge_set.store(true, std::memory_order_release);
+     return 1;
+ }
+@@ -9638,7 +9670,67 @@ VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_
+ 
+ VISE_CORE_API int VISE_CALL vise_core_input_capture(void)
+ {
+-    return g_input_capture.load(std::memory_order_relaxed);
++    return (g_input_capture.load(std::memory_order_relaxed) != 0 ||
++            g_menu_capture_keys.load(std::memory_order_relaxed) != 0) ? 1 : 0;
++}
++
++VISE_CORE_API int VISE_CALL vise_core_set_frame_hook(vise_core_frame_fn fn, void* user)
++{
++    std::lock_guard<std::mutex> lock(g_overlay_mutex); // waits for a frame running
++    g_frame_hook = fn;
++    g_frame_hook_user = fn != nullptr ? user : nullptr;
++    return 1;
++}
++
++VISE_CORE_API int VISE_CALL vise_core_set_key_hook(vise_core_key_fn fn, void* user)
++{
++    std::lock_guard<std::mutex> lock(g_overlay_mutex);
++    g_key_hook = fn;
++    g_key_hook_user = fn != nullptr ? user : nullptr;
++    return 1;
++}
++
++VISE_CORE_API void VISE_CALL vise_core_set_pad(const vise_core_pad_v1* pad)
++{
++    std::lock_guard<std::mutex> lock(g_pad_mutex);
++    if (pad == nullptr || pad->size < sizeof(vise_core_pad_v1)) {
++        g_pad = {};
++        g_pad_given = false;
++        return;
++    }
++    g_pad = *pad;
++    g_pad.size = sizeof(vise_core_pad_v1);
++    g_pad_given = true;
++}
++
++VISE_CORE_API int VISE_CALL vise_core_get_pad(vise_core_pad_v1* out)
++{
++    if (out == nullptr || out->size < sizeof(vise_core_pad_v1))
++        return 0;
++    std::lock_guard<std::mutex> lock(g_pad_mutex);
++    if (!g_pad_given)
++        return 0;
++    *out = g_pad;
++    return 1;
++}
++
++VISE_CORE_API void VISE_CALL vise_core_set_menu_capture(int keys, uint32_t pad_buttons, int sticks)
++{
++    g_menu_capture_keys.store(keys != 0 ? 1 : 0, std::memory_order_relaxed);
++    g_menu_capture_pad.store(pad_buttons, std::memory_order_relaxed);
++    g_menu_capture_sticks.store(sticks != 0 ? 1 : 0, std::memory_order_relaxed);
++}
++
++VISE_CORE_API uint32_t VISE_CALL vise_core_pad_capture(int* sticks)
++{
++    if (sticks != nullptr)
++        *sticks = g_menu_capture_sticks.load(std::memory_order_relaxed);
++    return g_menu_capture_pad.load(std::memory_order_relaxed);
++}
++
++VISE_CORE_API int VISE_CALL vise_core_menu_open(void)
++{
++    return g_external_menu_open.load(std::memory_order_acquire) ? 1 : 0;
+ }
+ #endif
+ 
+diff --git a/plugins/CMakeLists.txt b/plugins/CMakeLists.txt
+index 5d15bac..618cdb4 100644
+--- a/plugins/CMakeLists.txt
++++ b/plugins/CMakeLists.txt
+@@ -8,7 +8,7 @@ if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/hello-asi/CMakeLists.txt")
+     add_subdirectory(hello-asi)
+ endif()
+ 
+-if(((WIN32 AND VISE_BUILD_MENU_PLUGIN) OR VISE_BUILD_HOSTS OR BUILD_TESTING) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vise-menu/CMakeLists.txt")
++if((VISE_BUILD_MENU_PLUGIN OR VISE_BUILD_HOSTS OR BUILD_TESTING) AND EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/vise-menu/CMakeLists.txt")
+     add_subdirectory(vise-menu)
+ endif()
+ 
+diff --git a/plugins/vise-menu/CMakeLists.txt b/plugins/vise-menu/CMakeLists.txt
+index 2f4e41a..4cb482d 100644
+--- a/plugins/vise-menu/CMakeLists.txt
++++ b/plugins/vise-menu/CMakeLists.txt
+@@ -131,6 +131,74 @@ if(VISE_BUILD_HOSTS OR BUILD_TESTING)
+     )
+ endif()
+ 
++# Linux: the menu's headers answer Windows calls through the core's win32_shim_linux.
++if(UNIX AND NOT APPLE AND (VISE_BUILD_HOSTS OR BUILD_TESTING))
++    foreach(t vise_menu_saved_entities_tests vise_menu_portable_tests vise_menu_missions_anims_stats_tests
++              vise_menu_kerosene_ports_tests vise_menu_toggle_key_tests)
++        target_include_directories(${t} PRIVATE "${PROJECT_SOURCE_DIR}/core/include" "${PROJECT_SOURCE_DIR}/core/src")
++        target_sources(${t} PRIVATE "${PROJECT_SOURCE_DIR}/core/src/win32_shim_linux.cpp")
++    endforeach()
++endif()
++
++# Linux: libvise-menu.so, drawn by the host's interface (overlay_vkx.cpp) with a Dear ImGui of
++# its own, 1.91.6 from VISE_IMGUI_DIR (the core files of the pinned release, unchanged).
++if(UNIX AND NOT APPLE AND VISE_BUILD_MENU_PLUGIN)
++    set(VISE_IMGUI_DIR "" CACHE PATH "Dear ImGui 1.91.6 sources (imgui.cpp and friends) for vise-menu on Linux")
++    if(NOT VISE_IMGUI_DIR OR NOT EXISTS "${VISE_IMGUI_DIR}/imgui.cpp")
++        message(FATAL_ERROR "vise-menu on Linux needs -DVISE_IMGUI_DIR=<Dear ImGui 1.91.6 sources>")
++    endif()
++    add_library(vise_menu_linux SHARED
++        ${vise_menu_saved_entities_sources}
++        ${vise_menu_saved_entities_menu_sources}
++        src/plugin_entry.cpp
++        src/hover_preview.cpp
++        src/menu_i18n.cpp
++        src/menu_ui.cpp
++        src/menu_overlay.cpp
++        src/mission_replay.cpp
++        src/mission_catalog.cpp
++        src/save_protection.cpp
++        src/overlay_vkx.cpp
++        src/sandbox_toys.cpp
++        src/scarlett_runtime.cpp
++        src/trainer.cpp
++        src/training_levels.cpp
++        src/vehicle_handling.cpp
++        src/preview.cpp
++        src/preview_cache.cpp
++        src/ttpf.cpp
++        "${PROJECT_SOURCE_DIR}/core/src/win32_shim_linux.cpp"
++        "${VISE_IMGUI_DIR}/imgui.cpp"
++        "${VISE_IMGUI_DIR}/imgui_draw.cpp"
++        "${VISE_IMGUI_DIR}/imgui_tables.cpp"
++        "${VISE_IMGUI_DIR}/imgui_widgets.cpp"
++    )
++    set_target_properties(vise_menu_linux PROPERTIES
++        PREFIX "lib"
++        OUTPUT_NAME "vise-menu"
++        SUFFIX ".so"
++        CXX_VISIBILITY_PRESET hidden
++        VISIBILITY_INLINES_HIDDEN ON
++    )
++    target_include_directories(vise_menu_linux PRIVATE
++        "${CMAKE_CURRENT_SOURCE_DIR}/src"
++        "${PROJECT_SOURCE_DIR}/core/include"
++        "${PROJECT_SOURCE_DIR}/core/src"
++        "${PROJECT_SOURCE_DIR}/plugins/luau/include"
++    )
++    target_include_directories(vise_menu_linux SYSTEM PRIVATE "${VISE_IMGUI_DIR}")
++    target_compile_definitions(vise_menu_linux PRIVATE _GNU_SOURCE)
++    target_link_libraries(vise_menu_linux PRIVATE vise::sdk ${CMAKE_DL_LIBS})
++    target_compile_features(vise_menu_linux PRIVATE cxx_std_20)
++    target_compile_options(vise_menu_linux PRIVATE -Wall -Wextra)
++    # Its own ImGui and helpers stay its own, whatever else the process holds.
++    target_link_options(vise_menu_linux PRIVATE -Wl,-Bsymbolic -Wl,--no-undefined)
++    set_source_files_properties(
++        "${VISE_IMGUI_DIR}/imgui.cpp" "${VISE_IMGUI_DIR}/imgui_draw.cpp"
++        "${VISE_IMGUI_DIR}/imgui_tables.cpp" "${VISE_IMGUI_DIR}/imgui_widgets.cpp"
++        PROPERTIES COMPILE_OPTIONS "-w")
++endif()
++
+ if(NOT WIN32 OR NOT VISE_BUILD_MENU_PLUGIN)
+     return()
+ endif()
+diff --git a/plugins/vise-menu/src/linux_host.hpp b/plugins/vise-menu/src/linux_host.hpp
+new file mode 100644
+index 0000000..f886b67
+--- /dev/null
++++ b/plugins/vise-menu/src/linux_host.hpp
+@@ -0,0 +1,58 @@
++#pragma once
++
++// Linux: what the menu asks VISE's core for (libvise_core.so, already loaded): the overlay host's
++// table, the frame and key hooks, the controller the host reads, and keeping input from the game.
++// Every lookup is by name, so a core without one of them answers "absent".
++
++#if !defined(_WIN32)
++
++#include <vise/core_runtime.h>
++
++#include <dlfcn.h>
++
++#include <cstdint>
++
++namespace vise_menu::linux_host {
++
++inline void* core_library() noexcept
++{
++    static void* const core = ::dlopen("libvise_core.so", RTLD_NOW | RTLD_NOLOAD);
++    return core;
++}
++
++template <typename Fn>
++Fn core_fn(const char* name) noexcept
++{
++    void* core = core_library();
++    return core ? reinterpret_cast<Fn>(::dlsym(core, name)) : nullptr;
++}
++
++// The controller as XInput gives it (false: none given yet).
++inline bool pad(vise_core_pad_v1& out) noexcept
++{
++    using Fn = int (*)(vise_core_pad_v1*);
++    static const Fn fn = core_fn<Fn>("vise_core_get_pad");
++    out = vise_core_pad_v1{};
++    out.size = sizeof(out);
++    return fn != nullptr && fn(&out) != 0;
++}
++
++inline void set_capture(bool keys, uint32_t pad_buttons, bool sticks) noexcept
++{
++    using Fn = void (*)(int, uint32_t, int);
++    static const Fn fn = core_fn<Fn>("vise_core_set_menu_capture");
++    if (fn)
++        fn(keys ? 1 : 0, pad_buttons, sticks ? 1 : 0);
++}
++
++inline void set_menu_open(bool open) noexcept
++{
++    using Fn = void (*)(int32_t);
++    static const Fn fn = core_fn<Fn>("vise_core_set_menu_open");
++    if (fn)
++        fn(open ? 1 : 0);
++}
++
++} // namespace vise_menu::linux_host
++
++#endif
+diff --git a/plugins/vise-menu/src/luau_script_manager.hpp b/plugins/vise-menu/src/luau_script_manager.hpp
+index 851db36..7a8bba5 100644
+--- a/plugins/vise-menu/src/luau_script_manager.hpp
++++ b/plugins/vise-menu/src/luau_script_manager.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "platform_windows.hpp"
+ #include <algorithm>
+ #include <array>
+ #include <cctype>
+diff --git a/plugins/vise-menu/src/menu_i18n.cpp b/plugins/vise-menu/src/menu_i18n.cpp
+index ea38c75..91e16fe 100644
+--- a/plugins/vise-menu/src/menu_i18n.cpp
++++ b/plugins/vise-menu/src/menu_i18n.cpp
+@@ -1,3 +1,4 @@
++#include "platform_windows.hpp"
+ #include "menu_i18n.hpp"
+ 
+ #include <algorithm>
+diff --git a/plugins/vise-menu/src/menu_overlay.cpp b/plugins/vise-menu/src/menu_overlay.cpp
+index d5d818a..9f422b0 100644
+--- a/plugins/vise-menu/src/menu_overlay.cpp
++++ b/plugins/vise-menu/src/menu_overlay.cpp
+@@ -8,12 +8,13 @@
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+-#include <windows.h>
++#include "platform_windows.hpp"
+ 
+ #include <cstring>
+ #include <filesystem>
+ #include <utility>
+ 
++#ifdef _WIN32
+ namespace vise_menu {
+ namespace {
+ 
+@@ -172,3 +173,4 @@ void MenuOverlay::stop() {
+ }
+ 
+ } // namespace vise_menu
++#endif
+diff --git a/plugins/vise-menu/src/menu_overlay.hpp b/plugins/vise-menu/src/menu_overlay.hpp
+index e6ed4c0..36faf8b 100644
+--- a/plugins/vise-menu/src/menu_overlay.hpp
++++ b/plugins/vise-menu/src/menu_overlay.hpp
+@@ -1,14 +1,55 @@
+ #pragma once
+ 
+ #include "menu_ui.hpp"
++#ifdef _WIN32
+ #include "overlay_d3d11.hpp"
+ #include "overlay_dx12.hpp"
++#else
++#include "overlay_vkx.hpp"
++#include <vise.h>
++#endif
+ 
+ #include <atomic>
+ #include <functional>
+ 
+ namespace vise_menu {
+ 
++#ifndef _WIN32
++// Linux: the host's interface draws the menu (OverlayVkx).
++class MenuOverlay {
++public:
++    MenuOverlay() = default;
++    ~MenuOverlay() { stop(); }
++
++    bool start(MenuUi* ui,
++               std::function<HudState()> hud_provider,
++               std::function<void()> on_quick_waypoint = {},
++               std::function<void()> on_worker_exit = {},
++               const vise_host_api_v1* host = nullptr) {
++        (void)host;
++        if (started_) {
++            return false;
++        }
++        started_ = vkx_.start(ui, std::move(hud_provider), std::move(on_quick_waypoint),
++                              std::move(on_worker_exit));
++        return started_;
++    }
++    void stop() {
++        if (started_) {
++            vkx_.stop();
++            started_ = false;
++        }
++    }
++    [[nodiscard]] bool is_running() const noexcept { return vkx_.is_running(); }
++    [[nodiscard]] bool dx12_install_pending() const noexcept { return false; }
++    [[nodiscard]] const char* backend() const noexcept { return "vkx"; }
++    [[nodiscard]] const char* backend_reason() const noexcept { return "Linux host"; }
++
++private:
++    OverlayVkx vkx_;
++    bool started_ = false;
++};
++#else
+ // Picks the renderer for the runner it finds itself in:
+ //   * Wine / Proton on a D3D12-only runner: the DX12 overlay (a layered D3D11
+ //     window plus a flip-model swap chain is not possible under DXVK, so the
+@@ -55,4 +96,6 @@ private:
+     bool started_ = false;
+ };
+ 
++#endif
++
+ } // namespace vise_menu
+diff --git a/plugins/vise-menu/src/menu_settings.hpp b/plugins/vise-menu/src/menu_settings.hpp
+index 04a6a3b..13ff050 100644
+--- a/plugins/vise-menu/src/menu_settings.hpp
++++ b/plugins/vise-menu/src/menu_settings.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include "platform_windows.hpp"
+ #include "input_nav.hpp"
+ #include "leonida_landmarks.hpp"
+ #include "menu_ui.hpp"
+@@ -842,6 +843,12 @@ namespace menu_settings_detail {
+         module_path = menu_settings_detail::query_module_file_path(self_mod);
+     }
+     return resolve_settings_path_from_paths(module_path, fallback_dir);
++#elif VISE_MENU_LINUX
++    // %LOCALAPPDATA%\VISE's counterpart, outside the mod folder the launcher refreshes.
++    const std::string local = menu_local_app_data();
++    std::error_code ec;
++    fallback_dir = local.empty() ? std::filesystem::current_path(ec) : std::filesystem::path(local) / "VISE";
++    return resolve_settings_path_from_paths({}, fallback_dir);
+ #else
+     std::error_code ec;
+     fallback_dir = std::filesystem::current_path(ec);
+diff --git a/plugins/vise-menu/src/mission_replay.cpp b/plugins/vise-menu/src/mission_replay.cpp
+index 2317cd5..d5b4496 100644
+--- a/plugins/vise-menu/src/mission_replay.cpp
++++ b/plugins/vise-menu/src/mission_replay.cpp
+@@ -1,3 +1,4 @@
++#include "platform_windows.hpp"
+ #include "mission_replay.hpp"
+ 
+ #include "scarlett_runtime.hpp"
+diff --git a/plugins/vise-menu/src/overlay_vkx.cpp b/plugins/vise-menu/src/overlay_vkx.cpp
+new file mode 100644
+index 0000000..7e5d54f
+--- /dev/null
++++ b/plugins/vise-menu/src/overlay_vkx.cpp
+@@ -0,0 +1,443 @@
++#include "overlay_vkx.hpp"
++
++#include "input_nav.hpp"
++#include "linux_host.hpp"
++#include "menu_settings.hpp"
++#include "platform_windows.hpp"
++
++#include <vise_luau.h>
++
++#include <imgui.h>
++
++#include <dlfcn.h>
++
++#include <algorithm>
++#include <array>
++#include <chrono>
++#include <cmath>
++#include <cstring>
++#include <filesystem>
++#include <string>
++#include <vector>
++
++namespace vise_menu {
++
++// The host's table: VISE's vise_luau_ui_bridge_v1, then draw_lists (core_runtime.h).
++struct OverlayVkx::Host {
++    vise_luau_ui_bridge_v1 bridge{};
++    vise_ui_draw_lists_fn draw_lists = nullptr;
++};
++
++namespace {
++
++using Clock = std::chrono::steady_clock;
++
++bool key_down(int vk) noexcept
++{
++    return vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8000) != 0;
++}
++
++// The host gives keys by their US layout position; AltGr has no layout here.
++char filter_char_for(int vk, bool shift, bool altgr) noexcept
++{
++    if (vk >= VK_NUMPAD0 && vk <= VK_NUMPAD9)
++        return static_cast<char>('0' + (vk - VK_NUMPAD0));
++    if (altgr)
++        return '\0';
++    bool upper = shift;
++    if (vk >= 'A' && vk <= 'Z' && (GetKeyState(VK_CAPITAL) & 1) != 0)
++        upper = !upper;
++    return fallback_filter_char_us(vk, vk >= 'A' && vk <= 'Z' ? upper : shift);
++}
++
++// The menu's typefaces: beside the mod (mods/vise/fonts), else the system's Liberation Sans.
++std::filesystem::path font_file(const char* name)
++{
++    namespace fs = std::filesystem;
++    std::vector<fs::path> dirs;
++    Dl_info info{};
++    if (::dladdr(reinterpret_cast<const void*>(&font_file), &info) != 0 && info.dli_fname &&
++        info.dli_fname[0] == '/')
++        dirs.push_back(fs::path(info.dli_fname).parent_path().parent_path() / "fonts");
++    for (const char* d : {"/usr/share/fonts/liberation", "/usr/share/fonts/liberation-sans",
++                          "/usr/share/fonts/truetype/liberation", "/usr/share/fonts/TTF"})
++        dirs.emplace_back(d);
++    std::error_code ec;
++    for (const auto& d : dirs) {
++        const auto p = d / name;
++        if (fs::is_regular_file(p, ec))
++            return p;
++    }
++    return {};
++}
++
++std::int64_t now_ns() noexcept
++{
++    return std::chrono::duration_cast<std::chrono::nanoseconds>(Clock::now().time_since_epoch()).count();
++}
++
++} // namespace
++
++OverlayVkx::OverlayVkx() = default;
++
++OverlayVkx::~OverlayVkx()
++{
++    stop();
++}
++
++bool OverlayVkx::start(MenuUi* ui,
++                       std::function<HudState()> hud_provider,
++                       std::function<void()> on_quick_waypoint,
++                       std::function<void()> on_worker_exit)
++{
++    (void)on_quick_waypoint;
++    if (!ui || running_.load(std::memory_order_acquire))
++        return false;
++    using SetFrameFn = int (*)(vise_core_frame_fn, void*);
++    using SetKeyFn = int (*)(vise_core_key_fn, void*);
++    const auto set_frame = linux_host::core_fn<SetFrameFn>("vise_core_set_frame_hook");
++    const auto set_key = linux_host::core_fn<SetKeyFn>("vise_core_set_key_hook");
++    if (!set_frame || !set_key)
++        return false; // a core without the menu's hooks
++    ui_ = ui;
++    hud_provider_ = std::move(hud_provider);
++    on_worker_exit_ = std::move(on_worker_exit);
++    host_ = std::make_unique<Host>();
++
++    IMGUI_CHECKVERSION();
++    ImGuiContext* previous = ImGui::GetCurrentContext();
++    ctx_ = ImGui::CreateContext();
++    ImGui::SetCurrentContext(ctx_);
++    ImGuiIO& io = ImGui::GetIO();
++    io.IniFilename = nullptr;
++    io.LogFilename = nullptr;
++    io.ConfigFlags |= ImGuiConfigFlags_NoMouseCursorChange;
++    ImGui::SetCurrentContext(previous);
++
++    running_.store(true, std::memory_order_release);
++    set_key(&OverlayVkx::key_thunk, this);
++    set_frame(&OverlayVkx::frame_thunk, this);
++    return true;
++}
++
++void OverlayVkx::stop()
++{
++    const bool was_running = running_.exchange(false, std::memory_order_acq_rel);
++    if (was_running) {
++        // Each waits for a call running, so nothing reaches this object after.
++        using SetFrameFn = int (*)(vise_core_frame_fn, void*);
++        using SetKeyFn = int (*)(vise_core_key_fn, void*);
++        if (const auto set_frame = linux_host::core_fn<SetFrameFn>("vise_core_set_frame_hook"))
++            set_frame(nullptr, nullptr);
++        if (const auto set_key = linux_host::core_fn<SetKeyFn>("vise_core_set_key_hook"))
++            set_key(nullptr, nullptr);
++        linux_host::set_capture(false, 0u, false);
++        linux_host::set_menu_open(false);
++    }
++    for (auto& k : linux_keys::down)
++        k.store(0u, std::memory_order_relaxed);
++    if (ctx_) {
++        ImGui::DestroyContext(ctx_);
++        ctx_ = nullptr;
++    }
++    // The canvases are the host's; they go with its frame state.
++    font_canvas_ = 0u;
++    picture_canvas_ = 0u;
++    picture_shown_ = 0u;
++    pictures_.reset();
++    host_.reset();
++    font_density_ = 0.0f;
++    font_body_ = font_bold_ = font_title_ = nullptr;
++    auto exit_cb = std::move(on_worker_exit_);
++    ui_ = nullptr;
++    hud_provider_ = nullptr;
++    on_worker_exit_ = nullptr;
++    if (was_running && exit_cb) {
++        try {
++            exit_cb();
++        } catch (...) {
++        }
++    }
++}
++
++void OverlayVkx::frame_thunk(void* user, int, float width, float height)
++{
++    try {
++        static_cast<OverlayVkx*>(user)->frame(width, height);
++    } catch (...) {
++    }
++}
++
++int OverlayVkx::key_thunk(void* user, uint32_t vk, int down, uint32_t)
++{
++    try {
++        return static_cast<OverlayVkx*>(user)->key(vk, down != 0);
++    } catch (...) {
++        return 0;
++    }
++}
++
++// On the host's input thread: the key's state for the menu's polling. While the menu is open it
++// keeps every key from the game and the other plugins; closed, only its own toggle keys.
++int OverlayVkx::key(uint32_t vk, bool down)
++{
++    if (vk == 0u || vk >= 256u)
++        return 0;
++    const bool was = linux_keys::down[vk].exchange(down ? 1u : 0u, std::memory_order_relaxed) != 0;
++    if (vk == static_cast<uint32_t>(VK_CAPITAL) && down && !was)
++        linux_keys::caps_lock.store(!linux_keys::caps_lock.load(std::memory_order_relaxed),
++                                    std::memory_order_relaxed);
++    // Sided modifiers come as the plain ones: keep both views.
++    if (vk == VK_SHIFT || vk == VK_CONTROL || vk == VK_MENU) {
++        const uint32_t left = vk == VK_SHIFT ? VK_LSHIFT : vk == VK_CONTROL ? VK_LCONTROL : VK_LMENU;
++        linux_keys::down[left].store(down ? 1u : 0u, std::memory_order_relaxed);
++    }
++    MenuUi* const ui = ui_;
++    if (!ui)
++        return 0;
++    if (ui->is_open())
++        return 1;
++    const auto toggles = menu_toggle_keys(ui->settings().toggle_vk);
++    return (static_cast<int>(vk) == toggles[0] || static_cast<int>(vk) == toggles[1]) ? 1 : 0;
++}
++
++bool OverlayVkx::ensure_fonts(float density)
++{
++    if (std::fabs(density - font_density_) <= 0.01f && font_body_)
++        return true;
++    ImGuiIO& io = ImGui::GetIO();
++    ImFontAtlas* atlas = io.Fonts;
++    atlas->Clear();
++    const auto regular = font_file("LiberationSans-Regular.ttf");
++    const auto bold = font_file("LiberationSans-Bold.ttf");
++    const auto add = [&](const std::filesystem::path& file, float size) -> ImFont* {
++        ImFontConfig cfg{};
++        cfg.RasterizerDensity = density;
++        cfg.OversampleH = 2;
++        cfg.OversampleV = 1;
++        cfg.SizePixels = size;
++        ImFont* f = nullptr;
++        if (!file.empty())
++            f = atlas->AddFontFromFileTTF(file.c_str(), size, &cfg, atlas->GetGlyphRangesDefault());
++        if (!f)
++            f = atlas->AddFontDefault(&cfg); // ProggyClean, scaled
++        return f;
++    };
++    ImFont* body = add(regular, 17.0f);
++    ImFont* b = add(bold.empty() ? regular : bold, 17.0f);
++    ImFont* title = add(bold.empty() ? regular : bold, 30.0f);
++    atlas->TexDesiredWidth = 2048;
++    if (!atlas->Build())
++        return false;
++    unsigned char* pixels = nullptr;
++    int w = 0, h = 0;
++    atlas->GetTexDataAsRGBA32(&pixels, &w, &h);
++    if (!pixels || w <= 0 || h <= 0 || w > 4096 || h > 4096)
++        return false;
++    const auto& b2 = host_->bridge;
++    if (font_canvas_ && (font_canvas_w_ != static_cast<uint32_t>(w) || font_canvas_h_ != static_cast<uint32_t>(h))) {
++        b2.destroy_canvas(b2.ctx, font_canvas_);
++        font_canvas_ = 0u;
++    }
++    if (!font_canvas_) {
++        font_canvas_ = b2.create_canvas(b2.ctx, static_cast<uint32_t>(w), static_cast<uint32_t>(h));
++        font_canvas_w_ = static_cast<uint32_t>(w);
++        font_canvas_h_ = static_cast<uint32_t>(h);
++    }
++    if (!font_canvas_ ||
++        !b2.update_canvas(b2.ctx, font_canvas_, pixels, static_cast<size_t>(w) * static_cast<size_t>(h) * 4u,
++                          static_cast<uint32_t>(w) * 4u))
++        return false;
++    atlas->SetTexID(static_cast<ImTextureID>(font_canvas_));
++    font_body_ = body;
++    font_bold_ = b;
++    font_title_ = title;
++    font_density_ = density;
++    return true;
++}
++
++// At each present, on the drawing thread, inside the host's frame.
++void OverlayVkx::frame(float width, float height)
++{
++    if (!running_.load(std::memory_order_acquire) || !ui_ || !ctx_ || width < 64.0f || height < 64.0f)
++        return;
++    if (!host_->draw_lists) {
++        using GetBridgeFn = int (*)(void*, uint32_t);
++        static const auto get = linux_host::core_fn<GetBridgeFn>("vise_core_get_ui_bridge");
++        Host h{};
++        if (!get || !get(&h, static_cast<uint32_t>(sizeof(Host))) ||
++            h.bridge.size < sizeof(vise_luau_ui_bridge_v1) + sizeof(void*) || !h.draw_lists ||
++            !h.bridge.create_canvas || !h.bridge.update_canvas || !h.bridge.destroy_canvas)
++            return; // the host cannot draw a plugin's own triangles
++        *host_ = h;
++    }
++
++    ImGuiContext* previous = ImGui::GetCurrentContext();
++    ImGui::SetCurrentContext(ctx_);
++    struct Restore {
++        ImGuiContext* ctx;
++        ~Restore() { ImGui::SetCurrentContext(ctx); }
++    } restore{previous};
++
++    // Laid out at 1080 lines as on a 1080p window; drawn at the output's size, glyphs
++    // rasterised at that density.
++    const float scale = std::clamp(height / 1080.0f, 1.0f, 4.0f);
++    if (!ensure_fonts(scale))
++        return;
++    ImGuiIO& io = ImGui::GetIO();
++    io.DisplaySize = ImVec2(width / scale, height / scale);
++    io.DisplayFramebufferScale = ImVec2(scale, scale);
++    const std::int64_t now = now_ns();
++    const float dt = last_ns_ ? std::clamp(static_cast<float>(now - last_ns_) / 1e9f, 1e-4f, 0.25f) : 1.0f / 60.0f;
++    last_ns_ = now;
++    io.DeltaTime = dt;
++
++    ImGui::NewFrame();
++    render(io.DisplaySize.x, io.DisplaySize.y, dt);
++    ImGui::Render();
++    submit(scale);
++}
++
++void OverlayVkx::render(float design_w, float design_h, float dt)
++{
++    MenuUi* const ui = ui_;
++    const auto now = Clock::now();
++    const std::int64_t now_ms =
++        std::chrono::duration_cast<std::chrono::milliseconds>(now.time_since_epoch()).count();
++    const MenuSettings cfg = ui->settings();
++    const auto toggle_keys = menu_toggle_keys(cfg.toggle_vk);
++
++    static KbdNavPoller kbd_nav{};
++    const KbdNavActions kbd = kbd_nav.poll(
++        true, ui->is_open(), ui->is_filter_active(), ui->is_page_searchable(), !ui->filter_text().empty(),
++        toggle_keys[0], toggle_keys[1], menu_home_key_is_free(cfg.toggle_vk), now_ms,
++        [](int vk) noexcept { return key_down(vk); },
++        [](int vk, bool shift, bool altgr) noexcept { return filter_char_for(vk, shift, altgr); });
++    if (kbd.toggle)           ui->toggle_open();
++    if (kbd.begin_filter)     ui->begin_filter();
++    if (kbd.clear_filter)     ui->clear_filter();
++    if (kbd.up)               ui->nav_up();
++    if (kbd.down)             ui->nav_down();
++    if (kbd.left)             ui->nav_left();
++    if (kbd.right)            ui->nav_right();
++    if (kbd.page_up)          ui->nav_page_up();
++    if (kbd.page_down)        ui->nav_page_down();
++    if (kbd.home)             ui->nav_home();
++    if (kbd.end)              ui->nav_end();
++    if (kbd.select)           ui->nav_select();
++    if (kbd.back)             ui->nav_back();
++    if (kbd.secondary)        ui->nav_secondary();
++    if (kbd.filter_backspace) ui->filter_backspace();
++    for (int i = 0; i < kbd.filter_char_count; ++i)
++        ui->filter_push_char(kbd.filter_chars[i]);
++
++    // The controller the host reads for the game.
++    static GamepadNavPoller pad_nav;
++    vise_core_pad_v1 pad{};
++    const bool pad_connected = linux_host::pad(pad);
++    GamepadSnapshot snap{};
++    if (pad_connected)
++        snap = make_xinput_gamepad_snapshot(static_cast<std::uint16_t>(pad.buttons), pad.left_trigger,
++                                            pad.right_trigger, pad.left_x, pad.left_y, pad.right_x,
++                                            pad.right_y);
++    ui->set_active_gamepad(snap.kind, snap.backend, snap.device_name);
++    if (cfg.gamepad_enabled && pad_connected) {
++        const GamepadNavActions actions =
++            pad_nav.poll_snapshot(snap, ui->is_open(), cfg.gamepad_enabled, cfg.gamepad_combo, now_ms);
++        if (actions.toggle) {
++            ui->toggle_open();
++        } else if (ui->is_open()) {
++            if (actions.up)        ui->nav_up();
++            if (actions.down)      ui->nav_down();
++            if (actions.page_up)   ui->nav_page_up();
++            if (actions.page_down) ui->nav_page_down();
++            if (actions.left)      ui->nav_left();
++            if (actions.right)     ui->nav_right();
++            if (actions.select)    ui->nav_select();
++            if (actions.back)      ui->nav_back();
++            if (actions.secondary) ui->nav_secondary();
++        }
++    } else {
++        pad_nav.reset_all();
++    }
++
++    // While open, the game gets no keys and none of the buttons the menu uses.
++    const bool menu_open = ui->is_open();
++    linux_host::set_capture(menu_open, menu_open ? kXInputMenuSuppressMask : 0u, false);
++    static bool reported_open = false;
++    if (menu_open != reported_open) {
++        linux_host::set_menu_open(menu_open);
++        reported_open = menu_open;
++    }
++
++    HudState hud{};
++    if (hud_provider_)
++        hud = hud_provider_();
++
++    ui->set_fallback_glyph_provider(FallbackGlyphProvider{});
++    ImDrawList* dl = ImGui::GetForegroundDrawList();
++    ui->render(dl, design_w, design_h, static_cast<ImFont*>(font_title_), static_cast<ImFont*>(font_body_),
++               static_cast<ImFont*>(font_bold_), hud, dt,
++               [this, dl](art::Picture pic, float x, float y, float w, float h) {
++                   const auto& b = host_->bridge;
++                   if (!pictures_)
++                       pictures_ = std::make_unique<art::PreviewCache>();
++                   if (!picture_canvas_ || picture_shown_ != pic.key) {
++                       const auto frame = pictures_->get(pic);
++                       if (!frame)
++                           return false;
++                       if (!picture_canvas_)
++                           picture_canvas_ = b.create_canvas(b.ctx, art::Frame::width, art::Frame::height);
++                       if (!picture_canvas_ ||
++                           !b.update_canvas(b.ctx, picture_canvas_,
++                                            reinterpret_cast<const uint8_t*>(frame->rgba.data()),
++                                            frame->rgba.size() * 4u, art::Frame::width * 4u))
++                           return false;
++                       picture_shown_ = pic.key;
++                   }
++                   dl->AddImage(static_cast<ImTextureID>(picture_canvas_), ImVec2(x, y), ImVec2(x + w, y + h));
++                   return true;
++               });
++}
++
++// The frame's triangles to the host, in the output's pixels.
++void OverlayVkx::submit(float scale)
++{
++    const ImDrawData* dd = ImGui::GetDrawData();
++    if (!dd || !dd->Valid || dd->CmdListsCount == 0)
++        return;
++    static std::vector<vise_ui_vertex_v1> vertices;
++    static std::vector<uint16_t> indices;
++    static std::vector<vise_ui_draw_cmd_v1> cmds;
++    vertices.clear();
++    indices.clear();
++    cmds.clear();
++    for (const ImDrawList* list : dd->CmdLists) {
++        const uint32_t vbase = static_cast<uint32_t>(vertices.size());
++        const uint32_t ibase = static_cast<uint32_t>(indices.size());
++        for (const ImDrawVert& v : list->VtxBuffer)
++            vertices.push_back({(v.pos.x - dd->DisplayPos.x) * scale, (v.pos.y - dd->DisplayPos.y) * scale,
++                                v.uv.x, v.uv.y, v.col});
++        indices.insert(indices.end(), list->IdxBuffer.begin(), list->IdxBuffer.end());
++        for (const ImDrawCmd& c : list->CmdBuffer) {
++            if (c.UserCallback || c.ElemCount == 0u)
++                continue;
++            vise_ui_draw_cmd_v1 d{};
++            d.clip[0] = (c.ClipRect.x - dd->DisplayPos.x) * scale;
++            d.clip[1] = (c.ClipRect.y - dd->DisplayPos.y) * scale;
++            d.clip[2] = (c.ClipRect.z - dd->DisplayPos.x) * scale;
++            d.clip[3] = (c.ClipRect.w - dd->DisplayPos.y) * scale;
++            d.canvas_id = static_cast<uint32_t>(c.GetTexID());
++            d.first_index = ibase + c.IdxOffset;
++            d.index_count = c.ElemCount;
++            d.vertex_offset = vbase + c.VtxOffset;
++            cmds.push_back(d);
++        }
++    }
++    if (!cmds.empty())
++        (void)host_->draw_lists(host_->bridge.ctx, vertices.data(), static_cast<uint32_t>(vertices.size()),
++                                indices.data(), static_cast<uint32_t>(indices.size()), cmds.data(),
++                                static_cast<uint32_t>(cmds.size()));
++}
++
++} // namespace vise_menu
+diff --git a/plugins/vise-menu/src/overlay_vkx.hpp b/plugins/vise-menu/src/overlay_vkx.hpp
+new file mode 100644
+index 0000000..05a1e51
+--- /dev/null
++++ b/plugins/vise-menu/src/overlay_vkx.hpp
+@@ -0,0 +1,70 @@
++#pragma once
++
++// Linux: draws MenuUi through the host's interface (nativ64's vkx), as OverlayDx12 does through
++// the game's D3D12 swap chain on Windows. The core calls this at each present on the drawing
++// thread (vise_core_set_frame_hook): one Dear ImGui of this plugin's own lays the menu out, and
++// its triangles go to the host's table (draw_lists), textured by canvases the host keeps (the
++// font atlas, pictures). Keys come from the host through the core (vise_core_set_key_hook), the
++// controller is the one the host reads for the game (vise_core_get_pad).
++
++#include "menu_ui.hpp"
++#include "preview_cache.hpp"
++
++#include <atomic>
++#include <cstdint>
++#include <functional>
++#include <memory>
++
++struct ImGuiContext;
++
++namespace vise_menu {
++
++class OverlayVkx {
++public:
++    OverlayVkx();
++    ~OverlayVkx();
++
++    OverlayVkx(const OverlayVkx&) = delete;
++    OverlayVkx& operator=(const OverlayVkx&) = delete;
++
++    bool start(MenuUi* ui,
++               std::function<HudState()> hud_provider,
++               std::function<void()> on_quick_waypoint = {},
++               std::function<void()> on_worker_exit = {});
++    void stop();
++
++    [[nodiscard]] bool is_running() const noexcept { return running_.load(std::memory_order_acquire); }
++    [[nodiscard]] bool install_pending() const noexcept { return false; }
++
++    struct Host;
++
++private:
++    static void frame_thunk(void* user, int overlay_open, float width, float height);
++    static int key_thunk(void* user, uint32_t vk, int down, uint32_t modifiers);
++    void frame(float width, float height);
++    int key(uint32_t vk, bool down);
++    void render(float design_w, float design_h, float dt);
++    bool ensure_fonts(float density);
++    void submit(float scale);
++
++    MenuUi* ui_ = nullptr;
++    std::function<HudState()> hud_provider_;
++    std::function<void()> on_worker_exit_;
++    std::atomic<bool> running_{false};
++
++    std::unique_ptr<Host> host_;
++    ImGuiContext* ctx_ = nullptr;
++    float font_density_ = 0.0f;
++    std::uint32_t font_canvas_ = 0u;
++    std::uint32_t font_canvas_w_ = 0u, font_canvas_h_ = 0u;
++    void* font_body_ = nullptr;
++    void* font_bold_ = nullptr;
++    void* font_title_ = nullptr;
++
++    std::unique_ptr<art::PreviewCache> pictures_;
++    std::uint32_t picture_canvas_ = 0u;
++    std::uint64_t picture_shown_ = 0u;
++    std::int64_t last_ns_ = 0;
++};
++
++} // namespace vise_menu
+diff --git a/plugins/vise-menu/src/platform_windows.hpp b/plugins/vise-menu/src/platform_windows.hpp
+new file mode 100644
+index 0000000..e748370
+--- /dev/null
++++ b/plugins/vise-menu/src/platform_windows.hpp
+@@ -0,0 +1,419 @@
++#pragma once
++
++// <windows.h> on Windows. On Linux (the title run natively by a loader, VISE_MENU_LINUX) the few
++// Windows calls and names the menu uses, answered from Linux: memory and PE headers through the
++// core's win32_shim_linux, the keyboard from the keys the host sends (menu_linux_keys), time
++// from the steady clock, paths as UTF-8. Calling-convention keywords become the game's ABI: in
++// this code they only ever mark the game's own functions.
++
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  include <windows.h>
++#  define VISE_MENU_LINUX 0
++#else
++#  define VISE_MENU_LINUX 1
++
++#  include "win32_shim_linux.hpp"
++
++#  include <vise/game_abi.hpp>
++
++#  include <sys/mman.h>
++#  include <sys/stat.h>
++#  include <unistd.h>
++
++#  include <array>
++#  include <atomic>
++#  include <chrono>
++#  include <cstdint>
++#  include <cstdio>
++#  include <cstdlib>
++#  include <cstring>
++#  include <cwchar>
++#  include <filesystem>
++#  include <string>
++#  include <strings.h>
++#  include <wctype.h>
++
++using namespace vise::core::win32_shim;
++
++#  ifndef WINAPI
++#    define WINAPI VISE_GAME_ABI
++#  endif
++#  ifndef __stdcall
++#    define __stdcall VISE_GAME_ABI
++#  endif
++#  ifndef __fastcall
++#    define __fastcall VISE_GAME_ABI
++#  endif
++#  ifndef __cdecl
++#    define __cdecl VISE_GAME_ABI
++#  endif
++#  define __readgsqword(offset) vise::core::win32_shim::readgsqword(offset)
++
++using BYTE = uint8_t;
++using SHORT = int16_t;
++using USHORT = uint16_t;
++using UINT = unsigned int;
++using ULONG = uint32_t;
++using HWND = void*;
++using LPVOID = void*;
++using UINT_PTR = uintptr_t;
++using ULONG_PTR = uintptr_t;
++using DWORD64 = uint64_t;
++
++union LARGE_INTEGER {
++    struct {
++        uint32_t LowPart;
++        int32_t HighPart;
++    };
++    int64_t QuadPart;
++};
++struct POINT {
++    LONG x;
++    LONG y;
++};
++struct SYSTEM_INFO {
++    WORD wProcessorArchitecture;
++    WORD wReserved;
++    DWORD dwPageSize;
++    LPVOID lpMinimumApplicationAddress;
++    LPVOID lpMaximumApplicationAddress;
++    ULONG_PTR dwActiveProcessorMask;
++    DWORD dwNumberOfProcessors;
++    DWORD dwProcessorType;
++    DWORD dwAllocationGranularity;
++    WORD wProcessorLevel;
++    WORD wProcessorRevision;
++};
++
++inline constexpr DWORD INVALID_FILE_ATTRIBUTES = 0xFFFFFFFFu;
++inline constexpr DWORD FILE_ATTRIBUTE_DIRECTORY = 0x10u;
++inline constexpr DWORD FILE_ATTRIBUTE_NORMAL = 0x80u;
++inline constexpr UINT CP_UTF8 = 65001u;
++inline constexpr DWORD MB_ERR_INVALID_CHARS = 0x8u;
++inline constexpr LONG ERROR_SUCCESS = 0;
++inline constexpr DWORD MEM_RELEASE = 0x8000u;
++
++// Windows virtual keys the menu names.
++enum : int {
++    VK_LBUTTON = 0x01, VK_RBUTTON = 0x02, VK_MBUTTON = 0x04, VK_BACK = 0x08, VK_TAB = 0x09,
++    VK_RETURN = 0x0D, VK_SHIFT = 0x10, VK_CONTROL = 0x11, VK_MENU = 0x12, VK_PAUSE = 0x13,
++    VK_CAPITAL = 0x14, VK_ESCAPE = 0x1B, VK_SPACE = 0x20, VK_PRIOR = 0x21, VK_NEXT = 0x22,
++    VK_END = 0x23, VK_HOME = 0x24, VK_LEFT = 0x25, VK_UP = 0x26, VK_RIGHT = 0x27, VK_DOWN = 0x28,
++    VK_INSERT = 0x2D, VK_DELETE = 0x2E,
++    VK_NUMPAD0 = 0x60, VK_NUMPAD1, VK_NUMPAD2, VK_NUMPAD3, VK_NUMPAD4, VK_NUMPAD5, VK_NUMPAD6,
++    VK_NUMPAD7, VK_NUMPAD8, VK_NUMPAD9, VK_MULTIPLY = 0x6A, VK_ADD = 0x6B, VK_SEPARATOR = 0x6C,
++    VK_SUBTRACT = 0x6D, VK_DECIMAL = 0x6E, VK_DIVIDE = 0x6F,
++    VK_F1 = 0x70, VK_F2, VK_F3, VK_F4, VK_F5, VK_F6, VK_F7, VK_F8, VK_F9, VK_F10, VK_F11, VK_F12,
++    VK_LSHIFT = 0xA0, VK_RSHIFT = 0xA1, VK_LCONTROL = 0xA2, VK_RCONTROL = 0xA3, VK_LMENU = 0xA4,
++    VK_RMENU = 0xA5, VK_OEM_1 = 0xBA, VK_OEM_PLUS = 0xBB, VK_OEM_COMMA = 0xBC, VK_OEM_MINUS = 0xBD,
++    VK_OEM_PERIOD = 0xBE, VK_OEM_2 = 0xBF, VK_OEM_3 = 0xC0, VK_OEM_4 = 0xDB, VK_OEM_5 = 0xDC,
++    VK_OEM_6 = 0xDD, VK_OEM_7 = 0xDE,
++};
++
++namespace vise_menu::linux_keys {
++// Which keys are down, as the host sent them (vise_core_set_key_hook), by Windows virtual key.
++inline std::array<std::atomic<uint8_t>, 256> down{};
++inline std::atomic<bool> caps_lock{false};
++} // namespace vise_menu::linux_keys
++
++inline SHORT GetAsyncKeyState(int vk) noexcept
++{
++    if (vk <= 0 || vk >= 256)
++        return 0;
++    return vise_menu::linux_keys::down[static_cast<size_t>(vk)].load(std::memory_order_relaxed) != 0
++               ? static_cast<SHORT>(0x8000)
++               : SHORT{0};
++}
++inline SHORT GetKeyState(int vk) noexcept
++{
++    SHORT s = GetAsyncKeyState(vk);
++    if (vk == VK_CAPITAL && vise_menu::linux_keys::caps_lock.load(std::memory_order_relaxed))
++        s = static_cast<SHORT>(s | 1);
++    return s;
++}
++
++inline DWORD GetTickCount() noexcept
++{
++    return static_cast<DWORD>(GetTickCount64());
++}
++inline BOOL QueryPerformanceFrequency(LARGE_INTEGER* out) noexcept
++{
++    if (out)
++        out->QuadPart = 1000000000ll;
++    return 1;
++}
++inline BOOL QueryPerformanceCounter(LARGE_INTEGER* out) noexcept
++{
++    if (out)
++        out->QuadPart = std::chrono::duration_cast<std::chrono::nanoseconds>(
++                            std::chrono::steady_clock::now().time_since_epoch())
++                            .count();
++    return 1;
++}
++inline void GetSystemInfo(SYSTEM_INFO* si) noexcept
++{
++    if (!si)
++        return;
++    *si = SYSTEM_INFO{};
++    si->dwPageSize = 4096u;
++    si->dwAllocationGranularity = 0x10000u;
++    si->lpMinimumApplicationAddress = reinterpret_cast<LPVOID>(uintptr_t{0x10000u});
++    si->lpMaximumApplicationAddress = reinterpret_cast<LPVOID>(uintptr_t{0x00007FFFFFFEFFFFull});
++    si->dwNumberOfProcessors = static_cast<DWORD>(::sysconf(_SC_NPROCESSORS_ONLN));
++}
++inline void* VirtualAlloc(void* address, SIZE_T size, DWORD type, DWORD protect) noexcept
++{
++    (void)type;
++    int prot = PROT_READ | PROT_WRITE;
++    if (protect == PAGE_EXECUTE_READWRITE)
++        prot |= PROT_EXEC;
++    else if (protect == PAGE_NOACCESS)
++        prot = PROT_NONE;
++    const int fixed = address != nullptr ? MAP_FIXED_NOREPLACE : 0;
++    void* p = ::mmap(address, size, prot, MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
++    return p == MAP_FAILED ? nullptr : p;
++}
++inline BOOL VirtualFree(void* address, SIZE_T size, DWORD) noexcept
++{
++    // MEM_RELEASE gives size 0: the mapping's own size is not known here, so one page at least.
++    return ::munmap(address, size ? size : 4096u) == 0 ? 1 : 0;
++}
++inline BOOL FlushInstructionCache(HANDLE, const void* address, SIZE_T size) noexcept
++{
++    __builtin___clear_cache(static_cast<char*>(const_cast<void*>(address)),
++                            static_cast<char*>(const_cast<void*>(address)) + size);
++    return 1;
++}
++inline DWORD GetCurrentProcessId() noexcept
++{
++    return static_cast<DWORD>(::getpid());
++}
++// The game's window is the host's: the menu takes it as always in front (the host sends keys
++// only while it has them).
++inline HWND GetForegroundWindow() noexcept
++{
++    return reinterpret_cast<HWND>(uintptr_t{1});
++}
++inline DWORD GetWindowThreadProcessId(HWND, DWORD* pid) noexcept
++{
++    if (pid)
++        *pid = GetCurrentProcessId();
++    return 1u;
++}
++inline BOOL IsWindowVisible(HWND) noexcept
++{
++    return 1;
++}
++inline BOOL IsIconic(HWND) noexcept
++{
++    return 0;
++}
++inline BOOL GetCursorPos(POINT* p) noexcept
++{
++    if (p)
++        *p = POINT{0, 0};
++    return 0;
++}
++inline HMODULE GetModuleHandleW(const wchar_t*) noexcept
++{
++    return nullptr;
++}
++inline HMODULE GetModuleHandleA(const char*) noexcept
++{
++    return nullptr;
++}
++inline void* GetProcAddress(HMODULE, const char*) noexcept
++{
++    return nullptr;
++}
++// No Windows DLLs on Linux.
++inline HMODULE LoadLibraryW(const wchar_t*) noexcept
++{
++    return nullptr;
++}
++// The running program (/proc/self/exe): the runner, not the title.
++inline DWORD GetModuleFileNameW(HMODULE module, wchar_t* buffer, DWORD size) noexcept
++{
++    if (module != nullptr || !buffer || size == 0)
++        return 0;
++    std::error_code ec;
++    const auto exe = std::filesystem::read_symlink("/proc/self/exe", ec);
++    if (ec)
++        return 0;
++    const std::wstring w = exe.wstring();
++    if (w.size() >= size) {
++        std::wmemcpy(buffer, w.c_str(), size - 1u);
++        buffer[size - 1u] = L'\0';
++        return size;
++    }
++    std::wmemcpy(buffer, w.c_str(), w.size() + 1u);
++    return static_cast<DWORD>(w.size());
++}
++
++inline int _stricmp(const char* a, const char* b) noexcept
++{
++    return ::strcasecmp(a, b);
++}
++inline int _wcsicmp(const wchar_t* a, const wchar_t* b) noexcept
++{
++    return ::wcscasecmp(a, b);
++}
++
++// UTF-8 to wide (UTF-32 on Linux), as MultiByteToWideChar(CP_UTF8) counts it.
++inline int MultiByteToWideChar(UINT, DWORD flags, const char* src, int src_len, wchar_t* dst, int dst_len) noexcept
++{
++    if (!src)
++        return 0;
++    const size_t n = src_len < 0 ? std::strlen(src) + 1u : static_cast<size_t>(src_len);
++    int out = 0;
++    for (size_t i = 0; i < n;) {
++        const auto c = static_cast<unsigned char>(src[i]);
++        uint32_t cp = 0;
++        size_t len = 0;
++        if (c < 0x80u) { cp = c; len = 1; }
++        else if ((c & 0xE0u) == 0xC0u) { cp = c & 0x1Fu; len = 2; }
++        else if ((c & 0xF0u) == 0xE0u) { cp = c & 0x0Fu; len = 3; }
++        else if ((c & 0xF8u) == 0xF0u) { cp = c & 0x07u; len = 4; }
++        else {
++            if (flags & MB_ERR_INVALID_CHARS)
++                return 0;
++            cp = 0xFFFDu;
++            len = 1;
++        }
++        if (i + len > n) {
++            if (flags & MB_ERR_INVALID_CHARS)
++                return 0;
++            cp = 0xFFFDu;
++            len = n - i;
++        } else {
++            for (size_t k = 1; k < len; ++k) {
++                const auto cc = static_cast<unsigned char>(src[i + k]);
++                if ((cc & 0xC0u) != 0x80u) {
++                    if (flags & MB_ERR_INVALID_CHARS)
++                        return 0;
++                    cp = 0xFFFDu;
++                    len = k;
++                    break;
++                }
++                cp = (cp << 6) | (cc & 0x3Fu);
++            }
++        }
++        if (dst && dst_len > 0) {
++            if (out >= dst_len)
++                return 0;
++            dst[out] = static_cast<wchar_t>(cp);
++        }
++        ++out;
++        i += len;
++    }
++    return out;
++}
++
++inline std::string menu_narrow_path(const wchar_t* path)
++{
++    try {
++        return std::filesystem::path(path).string();
++    } catch (...) {
++        return {};
++    }
++}
++inline int _wfopen_s(FILE** out, const wchar_t* path, const wchar_t* mode) noexcept
++{
++    if (!out || !path || !mode)
++        return 22;
++    char m[8]{};
++    for (size_t i = 0; i + 1 < sizeof m && mode[i]; ++i)
++        m[i] = static_cast<char>(mode[i]);
++    *out = std::fopen(menu_narrow_path(path).c_str(), m);
++    return *out ? 0 : 2;
++}
++inline FILE* _wfopen(const wchar_t* path, const wchar_t* mode) noexcept
++{
++    FILE* f = nullptr;
++    (void)_wfopen_s(&f, path, mode);
++    return f;
++}
++inline DWORD GetFileAttributesW(const wchar_t* path) noexcept
++{
++    struct stat st {};
++    if (!path || ::stat(menu_narrow_path(path).c_str(), &st) != 0)
++        return INVALID_FILE_ATTRIBUTES;
++    return S_ISDIR(st.st_mode) ? FILE_ATTRIBUTE_DIRECTORY : FILE_ATTRIBUTE_NORMAL;
++}
++// Where Windows' %LOCALAPPDATA% is: the user's data folder ($XDG_DATA_HOME, else ~/.local/share).
++inline std::string menu_local_app_data()
++{
++    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] == '/')
++        return xdg;
++    if (const char* home = std::getenv("HOME"); home && home[0] == '/')
++        return std::string(home) + "/.local/share";
++    return {};
++}
++inline DWORD GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size) noexcept
++{
++    if (!name)
++        return 0;
++    const std::string key = menu_narrow_path(name);
++    std::string local;
++    const char* value = std::getenv(key.c_str());
++    if (key == "LOCALAPPDATA" && !value) {
++        local = menu_local_app_data();
++        value = local.empty() ? nullptr : local.c_str();
++    }
++    if (!value)
++        return 0;
++    const int needed = MultiByteToWideChar(CP_UTF8, 0, value, -1, nullptr, 0); // with the NUL
++    if (!buffer || size < static_cast<DWORD>(needed))
++        return static_cast<DWORD>(needed);
++    (void)MultiByteToWideChar(CP_UTF8, 0, value, -1, buffer, static_cast<int>(size));
++    return static_cast<DWORD>(needed - 1);
++}
++inline DWORD GetEnvironmentVariableA(const char* name, char* buffer, DWORD size) noexcept
++{
++    const char* value = name ? std::getenv(name) : nullptr;
++    if (!value)
++        return 0;
++    const size_t len = std::strlen(value);
++    if (!buffer || size <= len)
++        return static_cast<DWORD>(len + 1u);
++    std::memcpy(buffer, value, len + 1u);
++    return static_cast<DWORD>(len);
++}
++inline int _wdupenv_s(wchar_t** out, size_t* len, const wchar_t* name) noexcept
++{
++    if (!out)
++        return 22;
++    *out = nullptr;
++    if (len)
++        *len = 0;
++    const DWORD n = GetEnvironmentVariableW(name, nullptr, 0);
++    if (n == 0)
++        return 0;
++    auto* buf = static_cast<wchar_t*>(std::malloc(sizeof(wchar_t) * n));
++    if (!buf)
++        return 12;
++    (void)GetEnvironmentVariableW(name, buf, n);
++    *out = buf;
++    if (len)
++        *len = n;
++    return 0;
++}
++inline DWORD GetCurrentDirectoryW(DWORD size, wchar_t* buffer) noexcept
++{
++    std::error_code ec;
++    const auto cwd = std::filesystem::current_path(ec);
++    if (ec)
++        return 0;
++    const std::wstring w = cwd.wstring();
++    if (!buffer || size <= w.size())
++        return static_cast<DWORD>(w.size() + 1u);
++    std::wmemcpy(buffer, w.c_str(), w.size() + 1u);
++    return static_cast<DWORD>(w.size());
++}
++#endif
+diff --git a/plugins/vise-menu/src/plugin_entry.cpp b/plugins/vise-menu/src/plugin_entry.cpp
+index 1ed59c5..98c4f2b 100644
+--- a/plugins/vise-menu/src/plugin_entry.cpp
++++ b/plugins/vise-menu/src/plugin_entry.cpp
+@@ -1,3 +1,5 @@
++#include "platform_windows.hpp"
++#include "linux_host.hpp"
+ #include "menu_ui.hpp"
+ #include "menu_settings.hpp"
+ #include "menu_overlay.hpp"
+@@ -36,7 +38,7 @@ void notify_core_menu_open(bool open) noexcept {
+         fn(open ? 1 : 0);
+     }
+ #else
+-    (void)open;
++    vise_menu::linux_host::set_menu_open(open);
+ #endif
+ }
+ 
+@@ -62,7 +64,6 @@ struct PluginRuntime {
+     vise_menu::MenuOverlay overlay;
+ };
+ 
+-#ifdef _WIN32
+ bool async_key_down(int vk) noexcept {
+     return vk > 0 && vk < 256 && (GetAsyncKeyState(vk) & 0x8000) != 0;
+ }
+@@ -143,7 +144,6 @@ void fire_row_key_bindings(PluginRuntime& rt, const vise_menu::HudState& hud) {
+                          vise_menu::tr(vise_menu::bind_condition_label(b.condition)));
+     }
+ }
+-#endif
+ 
+ std::unique_ptr<PluginRuntime> g_runtime;
+ 
+@@ -229,9 +229,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
+                 for (auto& t : toasts) {
+                     raw->ui.push_toast(std::move(t));
+                 }
+-#ifdef _WIN32
+                 handle_row_key_capture(*raw);
+-#endif
+                 raw->trainer.set_menu_input_state(raw->ui.is_open(), raw->ui.is_filter_active());
+                 raw->trainer.set_hover_preview_selection(raw->ui.hover_preview_selection());
+                 if (raw->ui.is_open()) {
+@@ -246,9 +244,7 @@ VISE_PLUGIN_ENTRY(const vise_host_api_v1* host, vise_plugin_info_v1* info) {
+                 vise_menu::global_plugin_menu_registry().set_menu_open(raw->ui.is_open());
+                 notify_core_menu_open(raw->ui.is_open());
+                 vise_menu::HudState hud = raw->trainer.hud_snapshot();
+-#ifdef _WIN32
+                 fire_row_key_bindings(*raw, hud);
+-#endif
+                 return hud;
+             };
+ 
+@@ -387,6 +383,8 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_set_toggle_state(
+     return vise_menu::plugin_menu_abi_trampolines::ext_set_toggle_state(handle, enabled);
+ }
+ 
++#ifdef _WIN32
++// DevBridge reads this; the Linux core has no DevBridge.
+ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
+     char* out_json,
+     size_t out_cap,
+@@ -412,5 +410,6 @@ VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_menu_dev_state(
+         return VISE_ERR_INTERNAL;
+     }
+ }
++#endif
+ 
+ } // extern "C"
+diff --git a/plugins/vise-menu/src/plugin_menu_registry.hpp b/plugins/vise-menu/src/plugin_menu_registry.hpp
+index be99b5e..b87d01e 100644
+--- a/plugins/vise-menu/src/plugin_menu_registry.hpp
++++ b/plugins/vise-menu/src/plugin_menu_registry.hpp
+@@ -300,6 +300,10 @@ namespace plugin_menu_detail {
+     std::error_code ec;
+     return std::filesystem::temp_directory_path(ec) / L"VISE";
+ #else
++    if (const char* xdg = std::getenv("XDG_DATA_HOME"); xdg && xdg[0] == '/')
++        return std::filesystem::path(xdg) / "VISE";
++    if (const char* home = std::getenv("HOME"); home && home[0] == '/')
++        return std::filesystem::path(home) / ".local" / "share" / "VISE";
+     std::error_code ec;
+     return std::filesystem::temp_directory_path(ec) / "VISE";
+ #endif
+diff --git a/plugins/vise-menu/src/preview_paths.hpp b/plugins/vise-menu/src/preview_paths.hpp
+index 1a144f0..12a94a3 100644
+--- a/plugins/vise-menu/src/preview_paths.hpp
++++ b/plugins/vise-menu/src/preview_paths.hpp
+@@ -1,5 +1,5 @@
+ #pragma once
+-#include <windows.h>
++#include "platform_windows.hpp"
+ #include <string>
+ #include <cstdio>
+ namespace vise_menu::art {
+diff --git a/plugins/vise-menu/src/scarlett_runtime.cpp b/plugins/vise-menu/src/scarlett_runtime.cpp
+index 11de17d..bf3a304 100644
+--- a/plugins/vise-menu/src/scarlett_runtime.cpp
++++ b/plugins/vise-menu/src/scarlett_runtime.cpp
+@@ -13,7 +13,7 @@
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+-#include <Windows.h>
++#include "platform_windows.hpp"
+ #if defined(_MSC_VER)
+ #include <intrin.h>
+ #endif
+@@ -342,7 +342,7 @@ struct alignas(16) InventoryFindCtx {
+     uint32_t key_filter;
+     uint32_t name_hash;
+     uint8_t pad[0x40];
+-    bool (*callback)(InventoryFindCtx*, void*, uint32_t);
++    bool (VISE_GAME_ABI* callback)(InventoryFindCtx*, void*, uint32_t);
+     void* copy;
+     void* destroy;
+     uint64_t pad_tail;
+@@ -359,9 +359,9 @@ bool seh_find_cash_item(uintptr_t base, uint32_t pathset_hash, InventoryItemLayo
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto get_local_inv = reinterpret_cast<void* (*)()>(base + kRvaLocalPlayerInventory);
+-        const auto get_item_def = reinterpret_cast<const void* (*)(uint32_t)>(base + kRvaItemDefLookup);
+-        const auto for_each = reinterpret_cast<void (*)(void*, const void*, InventoryFindCtx*)>(
++        const auto get_local_inv = reinterpret_cast<void* (VISE_GAME_ABI*)()>(base + kRvaLocalPlayerInventory);
++        const auto get_item_def = reinterpret_cast<const void* (VISE_GAME_ABI*)(uint32_t)>(base + kRvaItemDefLookup);
++        const auto for_each = reinterpret_cast<void (VISE_GAME_ABI*)(void*, const void*, InventoryFindCtx*)>(
+             base + kRvaInventoryForEach);
+         void* inv = get_local_inv();
+         if (!inv) {
+@@ -449,7 +449,7 @@ uint32_t seh_submit_vehicle_create(uintptr_t base,
+     __try {
+ #endif
+         const auto submit_fn =
+-            reinterpret_cast<uint32_t (*)(VehicleCreateRequest*, const void*, int*)>(
++            reinterpret_cast<uint32_t (VISE_GAME_ABI*)(VehicleCreateRequest*, const void*, int*)>(
+                 base + kRvaVehicleCreateSubmit);
+         return submit_fn(req, empty_callbacks, out_status);
+ #if defined(_MSC_VER)
+@@ -475,7 +475,7 @@ bool seh_request_outfit_collection(uintptr_t base, uint32_t coll) noexcept {
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<bool (*)(uint32_t, uint8_t, const void*, const void*)>(
++        const auto fn = reinterpret_cast<bool (VISE_GAME_ABI*)(uint32_t, uint8_t, const void*, const void*)>(
+             base + kRvaOutfitCollectionRequest);
+         return fn(coll, static_cast<uint8_t>(6u), zero_done_cb, zero_fail_cb);
+ #if defined(_MSC_VER)
+@@ -571,7 +571,7 @@ bool seh_metaped_remove_categories(uintptr_t base,
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<void (*)(uintptr_t, const MetaPedCategorySlice*, void*, uint8_t)>(
++        const auto fn = reinterpret_cast<void (VISE_GAME_ABI*)(uintptr_t, const MetaPedCategorySlice*, void*, uint8_t)>(
+             base + kRvaMetaPedRemoveCategories);
+         fn(cped, &slice, nullptr, static_cast<uint8_t>(0x1Du));
+         return true;
+@@ -614,24 +614,24 @@ int seh_dress_ped_live(uintptr_t base,
+         if (out_step != nullptr) *out_step = 1;
+         uint32_t inv_id = 0xFFFFFFFFu;
+         uint8_t created = 0u;
+-        const auto new_inv = reinterpret_cast<uint64_t (*)(uint32_t*, uint8_t*, uint8_t)>(
++        const auto new_inv = reinterpret_cast<uint64_t (VISE_GAME_ABI*)(uint32_t*, uint8_t*, uint8_t)>(
+             base + kRvaLookNewInv);
+         (void)new_inv(&inv_id, &created, static_cast<uint8_t>(2u));
+         if ((inv_id & 0xFFFFu) == 0xFFFFu) {
+             return 0;
+         }
+ 
+-        const auto free_inv = reinterpret_cast<void (*)(const uint32_t*)>(base + kRvaLookOnFailedFree);
++        const auto free_inv = reinterpret_cast<void (VISE_GAME_ABI*)(const uint32_t*)>(base + kRvaLookOnFailedFree);
+ 
+         if (out_step != nullptr) *out_step = 2;
+-        const auto attach_ped = reinterpret_cast<uint8_t (*)(uintptr_t, uint32_t)>(base + kRvaLookAttachPed);
++        const auto attach_ped = reinterpret_cast<uint8_t (VISE_GAME_ABI*)(uintptr_t, uint32_t)>(base + kRvaLookAttachPed);
+         if (!attach_ped(cped, inv_id)) {
+             free_inv(&inv_id);
+             return 0;
+         }
+ 
+         if (out_step != nullptr) *out_step = 3;
+-        const auto fill_item = reinterpret_cast<uint64_t (*)(
++        const auto fill_item = reinterpret_cast<uint64_t (VISE_GAME_ABI*)(
+             uint32_t, uintptr_t, const uint32_t*, uint64_t, uint64_t, uint32_t)>(base + kRvaLookFillItem);
+         uint32_t last_rc = 0u;
+         if (pair_count == 0u || ref_pairs == nullptr) {
+@@ -661,7 +661,7 @@ int seh_dress_ped_live(uintptr_t base,
+             static_cast<uint64_t>(base + kRvaLookCopy4),
+             static_cast<uint64_t>(base + kRvaLookDestroyNop),
+         };
+-        const auto build_fn = reinterpret_cast<uint8_t (*)(
++        const auto build_fn = reinterpret_cast<uint8_t (VISE_GAME_ABI*)(
+             uint32_t, uint8_t, const GameLookDelegate*, const GameLookDelegate*)>(
+             base + kRvaOutfitCollectionRequest);
+         if (!build_fn(inv_id, static_cast<uint8_t>(1u), &on_built, &on_failed)) {
+@@ -682,7 +682,7 @@ vise::NativeHandle seh_entity_to_guid(uintptr_t base, uintptr_t entity_ptr) noex
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<void (*)(void*, vise::NativeHandle*, int)>(
++        const auto fn = reinterpret_cast<void (VISE_GAME_ABI*)(void*, vise::NativeHandle*, int)>(
+             base + kRvaEntityToGuid);
+         fn(reinterpret_cast<void*>(entity_ptr), &out, 2);
+         return out;
+@@ -698,7 +698,7 @@ uintptr_t seh_resolve_entity(uintptr_t base, uintptr_t rva, vise::NativeHandle g
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<uintptr_t (*)(const vise::NativeHandle*)>(base + rva);
++        const auto fn = reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(const vise::NativeHandle*)>(base + rva);
+         return fn(&copy);
+ #if defined(_MSC_VER)
+     } __except (EXCEPTION_EXECUTE_HANDLER) {
+@@ -711,7 +711,7 @@ uintptr_t seh_call_u32_to_ptr(uintptr_t base, uintptr_t rva, uint32_t id) noexce
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<uintptr_t (*)(uint32_t)>(base + rva);
++        const auto fn = reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uint32_t)>(base + rva);
+         return fn(id);
+ #if defined(_MSC_VER)
+     } __except (EXCEPTION_EXECUTE_HANDLER) {
+@@ -724,7 +724,7 @@ uintptr_t seh_call_void_to_ptr(uintptr_t base, uintptr_t rva) noexcept {
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<uintptr_t (*)()>(base + rva);
++        const auto fn = reinterpret_cast<uintptr_t (VISE_GAME_ABI*)()>(base + rva);
+         return fn();
+ #if defined(_MSC_VER)
+     } __except (EXCEPTION_EXECUTE_HANDLER) {
+@@ -771,8 +771,8 @@ bool seh_submit_weapon_acquire(uintptr_t base,
+     __try {
+ #endif
+         const auto resolve_ped =
+-            reinterpret_cast<void* (*)(const vise::NativeHandle*)>(base + kRvaPedResolve);
+-        const auto get_inv = reinterpret_cast<void* (*)(uint32_t)>(base + kRvaInventoryById);
++            reinterpret_cast<void* (VISE_GAME_ABI*)(const vise::NativeHandle*)>(base + kRvaPedResolve);
++        const auto get_inv = reinterpret_cast<void* (VISE_GAME_ABI*)(uint32_t)>(base + kRvaInventoryById);
+         const uintptr_t entity = reinterpret_cast<uintptr_t>(resolve_ped(&ped_copy));
+         uint32_t entity_id = 0u;
+         if (entity == 0u || !safe_read(entity + 0x9Cu, entity_id)) {
+@@ -783,7 +783,7 @@ bool seh_submit_weapon_acquire(uintptr_t base,
+             return false;
+         }
+         const auto submit =
+-            reinterpret_cast<void (*)(void*, uint32_t*, WeaponAcquireRequest*, void*)>(
++            reinterpret_cast<void (VISE_GAME_ABI*)(void*, uint32_t*, WeaponAcquireRequest*, void*)>(
+                 base + kRvaWeaponTxSubmit);
+         submit(reinterpret_cast<void*>(inv + 0x190u), &tx, &req, empty_callback);
+         return tx != invalid_tx;
+@@ -802,7 +802,7 @@ bool seh_read_vehicle_mod_part(uintptr_t base,
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<void (*)(uint32_t*, uint32_t, uint32_t)>(
++        const auto fn = reinterpret_cast<void (VISE_GAME_ABI*)(uint32_t*, uint32_t, uint32_t)>(
+             base + kRvaVehicleModPartGet);
+         fn(out_part, entity_id, category_hash);
+         return true;
+@@ -881,13 +881,13 @@ bool seh_read_vehicle_plate_text(uintptr_t base,
+     __try {
+ #endif
+         const auto resolve_veh =
+-            reinterpret_cast<uintptr_t (*)(const vise::NativeHandle*)>(base + kRvaVehicleResolve);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(const vise::NativeHandle*)>(base + kRvaVehicleResolve);
+         const auto get_c16 =
+-            reinterpret_cast<uintptr_t (*)(uint32_t)>(base + kRvaVehicleVisualC16);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uint32_t)>(base + kRvaVehicleVisualC16);
+         const auto get_plate_data =
+-            reinterpret_cast<uintptr_t (*)(void*)>(base + kRvaGetPlateData);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(void*)>(base + kRvaGetPlateData);
+         const auto get_plate_text =
+-            reinterpret_cast<const char* (*)(void*)>(base + kRvaGetPlateText);
++            reinterpret_cast<const char* (VISE_GAME_ABI*)(void*)>(base + kRvaGetPlateText);
+ 
+         const uintptr_t veh_ptr = resolve_veh(&veh_copy);
+         uint32_t ecs_handle = 0u;
+@@ -938,19 +938,19 @@ bool seh_set_vehicle_plate_text(uintptr_t base,
+     __try {
+ #endif
+         const auto resolve_veh =
+-            reinterpret_cast<uintptr_t (*)(const vise::NativeHandle*)>(base + kRvaVehicleResolve);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(const vise::NativeHandle*)>(base + kRvaVehicleResolve);
+         const auto get_c16 =
+-            reinterpret_cast<uintptr_t (*)(uint32_t)>(base + kRvaVehicleVisualC16);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uint32_t)>(base + kRvaVehicleVisualC16);
+         const auto get_plate_data =
+-            reinterpret_cast<uintptr_t (*)(void*)>(base + kRvaGetPlateData);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(void*)>(base + kRvaGetPlateData);
+         const auto set_plate_text =
+-            reinterpret_cast<int (*)(void*, const char*, int, int)>(base + kRvaSetPlateText);
++            reinterpret_cast<int (VISE_GAME_ABI*)(void*, const char*, int, int)>(base + kRvaSetPlateText);
+         const auto apply_plate_shader =
+-            reinterpret_cast<void (*)(void*, void*)>(base + kRvaApplyPlateShader);
++            reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(base + kRvaApplyPlateShader);
+         const auto get_mod_comp =
+-            reinterpret_cast<uintptr_t (*)(uint32_t)>(base + kRvaVehicleModCompC1E);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uint32_t)>(base + kRvaVehicleModCompC1E);
+         const auto get_plate_text =
+-            reinterpret_cast<const char* (*)(void*)>(base + kRvaGetPlateText);
++            reinterpret_cast<const char* (VISE_GAME_ABI*)(void*)>(base + kRvaGetPlateText);
+ 
+         const uintptr_t veh_ptr = resolve_veh(&veh_copy);
+         uint32_t ecs_handle = 0u;
+@@ -1036,7 +1036,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept {
+     if (slot < 0 || slot >= 128) {
+         return 0u;
+     }
+-#if defined(_MSC_VER) && defined(_M_X64)
++#if (defined(_MSC_VER) && defined(_M_X64)) || VISE_MENU_LINUX
+     const uintptr_t tls_array = static_cast<uintptr_t>(__readgsqword(0x58));
+     if (tls_array < 0x10000u) {
+         return 0u;
+@@ -1115,7 +1115,7 @@ uintptr_t seh_call_program_getter(uintptr_t fn_addr, uintptr_t ctx) noexcept {
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto fn = reinterpret_cast<uintptr_t (*)(uintptr_t)>(fn_addr);
++        const auto fn = reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uintptr_t)>(fn_addr);
+         return fn(ctx);
+ #if defined(_MSC_VER)
+     } __except (EXCEPTION_EXECUTE_HANDLER) {
+@@ -1132,7 +1132,7 @@ bool seh_pin_task(uintptr_t base, uint64_t holder[4], uintptr_t task) noexcept {
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto pin_fn = reinterpret_cast<void (*)(void*, void*)>(base + kRvaTaskPin);
++        const auto pin_fn = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(base + kRvaTaskPin);
+         pin_fn(holder, reinterpret_cast<void*>(task));
+         return true;
+ #if defined(_MSC_VER)
+@@ -1147,7 +1147,7 @@ bool seh_unpin_task(uintptr_t base, uint64_t holder[4]) noexcept {
+ #if defined(_MSC_VER)
+     __try {
+ #endif
+-        const auto unpin_fn = reinterpret_cast<void (*)(void*, void*)>(base + kRvaTaskUnpin);
++        const auto unpin_fn = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(base + kRvaTaskUnpin);
+         unpin_fn(holder, nullptr);
+         std::memset(holder, 0, sizeof(uint64_t) * 4u);
+         return true;
+@@ -2381,7 +2381,9 @@ bool seh_clear_ped_script_lock(uintptr_t base,
+                                uint32_t owner_tid,
+                                uint32_t cur_tid,
+                                bool drain_all_script_locks) noexcept {
++#if defined(_MSC_VER)
+     __try {
++#endif
+         if (!is_readable_region(cped_ptr, 0x40u)) {
+             return false;
+         }
+@@ -2439,9 +2441,11 @@ bool seh_clear_ped_script_lock(uintptr_t base,
+             remove_fn(lock_table, lock_kind, pack_ped_lock_key(tids[i], kPedScriptLockSourceHash));
+         }
+         return true;
++#if defined(_MSC_VER)
+     } __except (EXCEPTION_EXECUTE_HANDLER) {
+         return false;
+     }
++#endif
+ }
+ 
+ } // namespace
+diff --git a/plugins/vise-menu/src/trainer.cpp b/plugins/vise-menu/src/trainer.cpp
+index 6e75df9..586bd3d 100644
+--- a/plugins/vise-menu/src/trainer.cpp
++++ b/plugins/vise-menu/src/trainer.cpp
+@@ -23,7 +23,8 @@
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+-#include <Windows.h>
++#include "platform_windows.hpp"
++#include "linux_host.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -150,6 +151,14 @@ void apply_outgoing_damage_modifier(const natives::Invoker& inv,
+ }
+ 
+ [[nodiscard]] GamepadSnapshot poll_freecam_xinput_pad() noexcept {
++#if VISE_MENU_LINUX
++    // The controller the host reads for the game (nativ64 gives it to the core).
++    vise_core_pad_v1 p{};
++    if (!linux_host::pad(p))
++        return GamepadSnapshot{};
++    return make_xinput_gamepad_snapshot(static_cast<std::uint16_t>(p.buttons), p.left_trigger,
++                                        p.right_trigger, p.left_x, p.left_y, p.right_x, p.right_y);
++#endif
+     struct XiPad {
+         WORD buttons;
+         BYTE lt;
+diff --git a/plugins/vise-menu/src/training_levels.cpp b/plugins/vise-menu/src/training_levels.cpp
+index e154234..c110694 100644
+--- a/plugins/vise-menu/src/training_levels.cpp
++++ b/plugins/vise-menu/src/training_levels.cpp
+@@ -2,6 +2,7 @@
+ // Attribution (MIT License): ACDevkit/Kerosene (src/training_data.cpp,
+ // src/training_menu.cpp; Daniel210191 PR #134, codeApe-7 PR #160, Syarx PR #100).
+ 
++#include "platform_windows.hpp"
+ #include "trainer.hpp"
+ 
+ #include "menu_rows.hpp"
+diff --git a/plugins/vise-menu/src/ttpf.cpp b/plugins/vise-menu/src/ttpf.cpp
+index ef19e30..6802359 100644
+--- a/plugins/vise-menu/src/ttpf.cpp
++++ b/plugins/vise-menu/src/ttpf.cpp
+@@ -48,6 +48,7 @@
+ //
+ // MurmurHash3_x64_128: Austin Appleby's public-domain algorithm. The zlib inflate is Kerosene's own (RFC 1950/1951).
+ // ---------------------------------------------------------------------------------------------------------------------
++#include "platform_windows.hpp"
+ #include "ttpf.h"
+ 
+ #include <algorithm>
+diff --git a/plugins/vise-menu/src/vehicle_handling.cpp b/plugins/vise-menu/src/vehicle_handling.cpp
+index eefd240..f32666b 100644
+--- a/plugins/vise-menu/src/vehicle_handling.cpp
++++ b/plugins/vise-menu/src/vehicle_handling.cpp
+@@ -7,7 +7,7 @@
+ #ifndef NOMINMAX
+ #define NOMINMAX
+ #endif
+-#include <Windows.h>
++#include "platform_windows.hpp"
+ 
+ #include <algorithm>
+ #include <array>
+@@ -242,11 +242,11 @@ bool seh_resolve_four_wheels(uintptr_t base,
+     __try {
+ #endif
+         const auto resolve_veh =
+-            reinterpret_cast<uintptr_t (*)(const vise::NativeHandle*)>(base + kRvaVehResolve);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(const vise::NativeHandle*)>(base + kRvaVehResolve);
+         const auto get_c32 =
+-            reinterpret_cast<uintptr_t (*)(uint32_t)>(base + kRvaVehC32Get);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uint32_t)>(base + kRvaVehC32Get);
+         const auto get_wheel =
+-            reinterpret_cast<uintptr_t (*)(void*, uint32_t)>(base + kRvaVehWheelGet);
++            reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(void*, uint32_t)>(base + kRvaVehWheelGet);
+ 
+         const uintptr_t veh_ptr = resolve_veh(&veh_copy);
+         if (veh_ptr == 0u) {
+@@ -318,9 +318,9 @@ bool seh_call_height_setters(uintptr_t base,
+     __try {
+ #endif
+         const auto set_runtime_h =
+-            reinterpret_cast<void (*)(uintptr_t, float)>(base + kRvaWheelHeightSet);
++            reinterpret_cast<void (VISE_GAME_ABI*)(uintptr_t, float)>(base + kRvaWheelHeightSet);
+         const auto set_visual_h =
+-            reinterpret_cast<void (*)(uintptr_t, float)>(base + kRvaWheelVisualH);
++            reinterpret_cast<void (VISE_GAME_ABI*)(uintptr_t, float)>(base + kRvaWheelVisualH);
+         set_runtime_h(runtime, value);
+         set_visual_h(wheel + 0xC00u, visual_total);
+         return true;
+diff --git a/tests/fuzz/CMakeLists.txt b/tests/fuzz/CMakeLists.txt
+index ea31d4b..2f84ebe 100644
+--- a/tests/fuzz/CMakeLists.txt
++++ b/tests/fuzz/CMakeLists.txt
+@@ -8,6 +8,7 @@ target_link_libraries(vise_parser_fuzz_tests PRIVATE vise::offline_core)
+ target_include_directories(vise_parser_fuzz_tests PRIVATE
+     "${PROJECT_SOURCE_DIR}/plugins/vise-vfs/src"
+     "${PROJECT_SOURCE_DIR}/plugins/vise-menu/src"
++    "${PROJECT_SOURCE_DIR}/core/src"
+     "${PROJECT_SOURCE_DIR}/plugins/vise-mnk/src"
+ )
+ target_compile_features(vise_parser_fuzz_tests PRIVATE cxx_std_20)

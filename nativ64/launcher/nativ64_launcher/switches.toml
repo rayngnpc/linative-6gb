@@ -1,0 +1,1922 @@
+# The launcher's settings table: one [[switch]] entry per setting.
+#
+# Fields:
+#   var          the environment variable the title reads
+#   id           the key the launcher stores the choice under (default: var)
+#   group        one of the [[group]] ids below
+#   page         the Settings sub-tab (default: advanced)
+#   section      optional group within that sub-tab
+#   label        the name shown in the window
+#   description  one plain line shown under the name
+#   default      the value of a run started with no choice made ("" = not set)
+#   experiment   true: marked "experiment" in the window
+#   apply        "env" (default): the value is the variable's value, "" unsets it
+#                "hang-watch": "on" starts the hang watcher next to the run
+#                "card": picks the run's card (NATIV64_GPU from config.toml) and its
+#                driver's shader cache variables (compose.py)
+#   choices      the values offered; aliases are other values that mean the same
+#   free         true: any value may also be typed in; the choices are the list offered
+#
+# Choices are stored in settings.json.
+
+[[group]]
+id = "engine"
+label = "Engine"
+
+[[group]]
+id = "window"
+label = "Window and overlays"
+
+[[group]]
+id = "console"
+label = "Console"
+
+[[group]]
+id = "gameplay"
+label = "Gameplay"
+
+[[group]]
+id = "speed"
+label = "Speed experiments"
+
+[[group]]
+id = "diagnostics"
+label = "Diagnostics"
+
+[[page]]
+id = "graphics"
+label = "Graphics"
+
+[[page]]
+id = "display"
+label = "Display"
+
+[[page]]
+id = "controls"
+label = "Controls"
+
+[[page]]
+id = "sound"
+label = "Sound and game"
+
+[[page]]
+id = "profiles"
+label = "Profiles"
+
+[[page]]
+id = "advanced"
+label = "Advanced"
+
+[[page]]
+id = "developer"
+label = "Developer"
+
+# The pages of vkx's in-game settings menu (F10), in order. Its rows are these switches, with their labels and choices:
+# `rows` by variable, then every vkx switch of the `sections`. The launcher writes the run's menu (ingame_menu in
+# settings.py) and takes back what the menu saved (ingame.conf). The Cheats page, when cheats are on, comes last.
+[[ingame_page]]
+id = "upscaling"
+label = "Upscaling"
+rows = ["NATIV64_VKX_UPSCALER", "NATIV64_VKX_UPSCALER_SCALE", "NATIV64_VKX_DLSS_PRESET", "NATIV64_VKX_DLSS_RR",
+        "NATIV64_VKX_DLSS_RR_PRETRANSP"]
+
+[[ingame_page]]
+id = "framegen"
+label = "Frame generation"
+rows = ["NATIV64_VKX_MOTION_FG", "NATIV64_VKX_DLSS_FG", "NATIV64_VKX_REFLEX", "NATIV64_VKX_ANTI_LAG",
+        "NATIV64_VKX_FG_PACING", "NATIV64_VKX_FG_CUT_HOLD"]
+
+[[ingame_page]]
+id = "display"
+label = "Display"
+rows = ["NATIV64_VKX_FRAME_RATE", "NATIV64_VKX_VSYNC", "NATIV64_VKX_HDR", "NATIV64_VKX_HUD_PLACEMENT", "NATIV64_VKX_HUD",
+        "NATIV64_VKX_HUD_CORNER", "NATIV64_VKX_HUD_TRANSPARENCY"]
+
+[[ingame_page]]
+id = "game"
+label = "Game settings"
+rows = ["NATIV64_VKX_PRESET"]
+sections = ["vkx game settings"]
+
+[[ingame_page]]
+id = "performance"
+label = "Performance"
+rows = ["NATIV64_VKX_RT_POOL_UNALIAS"]
+
+[[switch]]
+id = "card"
+group = "engine"
+page = "graphics"
+label = "Graphics card"
+description = "Which graphics card runs the game. Each card needs its own Prepare."
+default = "nvidia"
+apply = "card"
+choices = [
+  { value = "nvidia", label = "NVIDIA" },
+  { value = "amd", label = "AMD" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_UPSCALER"
+group = "engine"
+page = "graphics"
+label = "Upscaler"
+description = "Off uses the game's upscaler. DLSS needs an NVIDIA card. FSR 4 (experimental) falls back to FSR 3.1 if its files are missing or it cannot run on your card. Choose FSR 3.1 to use it directly."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "dlss", label = "DLSS (experimental, NVIDIA only)" },
+  { value = "fsr4", label = "FSR 4 (experimental)" },
+  { value = "xess", label = "Intel XeSS (experimental)" },
+  { value = "d4r", label = "DLSS preset M via d4r (experimental)" },
+  { value = "fsr", label = "FSR 3.1" },
+]
+
+
+[[switch]]
+var = "NATIV64_VKX_RESOLUTION"
+group = "engine"
+page = "graphics"
+label = "Resolution"
+description = "The game's output size, separate from Window size. A wide choice sets the native SDR mode and keeps a 3840x2160 menu and HUD surface. Restart to change it."
+default = ""
+choices = [
+  { value = "", label = "No launcher override" },
+  { value = "1920x1080", label = "1920x1080" },
+  { value = "2560x1440", label = "2560x1440" },
+  { value = "3840x2160", label = "3840x2160" },
+  { value = "1920x1280", label = "1920x1280 (3:2)" },
+  { value = "2160x1440", label = "2160x1440 (3:2)" },
+  { value = "2496x1664", label = "2496x1664 (3:2)" },
+  { value = "2880x1920", label = "2880x1920 (3:2)" },
+  { value = "3000x2000", label = "3000x2000 (3:2)" },
+  { value = "3240x2160", label = "3240x2160 (3:2)" },
+  { value = "3840x2560", label = "3840x2560 (3:2)" },
+  { value = "1280x800", label = "1280x800 (16:10)" },
+  { value = "1440x900", label = "1440x900 (16:10)" },
+  { value = "1680x1050", label = "1680x1050 (16:10)" },
+  { value = "1920x1200", label = "1920x1200 (16:10)" },
+  { value = "2240x1400", label = "2240x1400 (16:10)" },
+  { value = "2560x1600", label = "2560x1600 (16:10)" },
+  { value = "2880x1800", label = "2880x1800 (16:10)" },
+  { value = "3072x1920", label = "3072x1920 (16:10)" },
+  { value = "3200x2000", label = "3200x2000 (16:10)" },
+  { value = "3840x2400", label = "3840x2400 (16:10)" },
+  { value = "2560x1080", label = "2560x1080 (ultrawide)" },
+  { value = "3440x1440", label = "3440x1440 (ultrawide)" },
+  { value = "5120x1440", label = "5120x1440 (ultrawide)" },
+]
+
+
+[[switch]]
+var = "NATIV64_VKX_HUD_PLACEMENT"
+group = "engine"
+page = "graphics"
+section = "Ultrawide"
+label = "HUD placement"
+description = "Only affects native ultrawide output with Menu and HUD scaling on. Automatic lays the HUD, radar and menus out across the whole screen at an ultrawide resolution, so the radar and the top-right info sit at the screen edges, and keeps them centered at any other resolution. Centered keeps them in the middle 16:9 area. Restart to apply."
+experiment = true
+default = "auto"
+choices = [
+  { value = "auto", label = "Automatic (screen edges at an ultrawide resolution)" },
+  { value = "centered", label = "Centered 16:9 area" },
+  { value = "screen edges", label = "Screen edges (experimental)" },
+]
+
+
+[[switch]]
+var = "NATIV64_VKX_FRAME_RATE"
+group = "engine"
+page = "graphics"
+label = "Frame-rate cap"
+description = "The most frames the game draws per second. The game's own cap is 30."
+default = ""
+choices = [
+  { value = "", label = "Game default (30)" },
+  { value = "30", label = "30" },
+  { value = "40", label = "40" },
+  { value = "60", label = "60" },
+  { value = "120", label = "120" },
+  { value = "240", label = "240" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_UPSCALER_SCALE"
+group = "engine"
+page = "graphics"
+label = "Upscaler render scale"
+description = "With DLSS or FSR, this sets the fraction of each output dimension to render. Choose a mode or type a number from 0.33 to 1."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Default" },
+  { value = "1", label = "Native (1)" },
+  { value = "0.77", label = "Ultra quality (0.77)" },
+  { value = "0.6666667", label = "Quality (2/3)" },
+  { value = "0.58", label = "Balanced (0.58)" },
+  { value = "0.5", label = "Performance (0.5)" },
+  { value = "0.33333334", label = "Ultra performance (1/3)" },
+]
+
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_PRESET"
+group = "engine"
+page = "graphics"
+section = "DLSS options"
+label = "DLSS model preset"
+description = "DLSS only. On Default, vkx asks for E below 100% render scale, where it keeps swaying leaves from flashing, and lets the driver pick at DLAA. Choose NGX default to let the driver pick the model."
+default = ""
+choices = [
+  { value = "", label = "Default" },
+  { value = "0", label = "NGX default" },
+  { value = "A", label = "A" },
+  { value = "B", label = "B" },
+  { value = "C", label = "C" },
+  { value = "D", label = "D" },
+  { value = "E", label = "E" },
+  { value = "F", label = "F" },
+  { value = "G", label = "G" },
+  { value = "H", label = "H" },
+  { value = "I", label = "I" },
+  { value = "J", label = "J" },
+  { value = "K", label = "K" },
+  { value = "L", label = "L" },
+  { value = "M", label = "M" },
+  { value = "N", label = "N" },
+  { value = "O", label = "O" },
+]
+
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_PATH"
+group = "engine"
+page = "graphics"
+section = "DLSS options"
+label = "DLSS model search path"
+description = "DLSS only. Type the folders NGX should search for models, separated by colons. Default uses the system model folders."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Default" },
+]
+
+
+
+
+
+
+
+
+
+
+[[switch]]
+var = "NATIV64_WINDOW"
+group = "window"
+page = "display"
+label = "Window"
+description = "How the title window opens. Windowed opens a floating window smaller than the screen. On a 3440x1440 screen the automatic size is 1920x1080. You can still maximize it."
+default = ""
+choices = [
+  { value = "", label = "Maximized" },
+  { value = "fullscreen", label = "Full screen" },
+  { value = "windowed", label = "Windowed (automatic size)" },
+  { value = "windowed:1280x720", label = "Windowed 1280x720" },
+  { value = "windowed:1600x900", label = "Windowed 1600x900" },
+  { value = "windowed:1920x1080", label = "Windowed 1920x1080" },
+  { value = "windowed:2560x1440", label = "Windowed 2560x1440" },
+]
+
+[[switch]]
+var = "NATIV64_OUTPUT"
+group = "window"
+page = "display"
+label = "Screen"
+description = "Full screen on this screen. Type its connector name, such as HDMI-A-1 (kscreen-doctor -o lists them)."
+default = ""
+free = true
+choices = [
+  { value = "", label = "The screen you work on" },
+]
+
+[[switch]]
+var = "NATIV64_WINDOW_SIZE"
+group = "window"
+page = "display"
+label = "Window size"
+description = "Opens the window floating at this size. Type it as WIDTHxHEIGHT, for example 1920x1080."
+default = ""
+free = true
+choices = [
+  { value = "", label = "As Window says" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HUD"
+group = "window"
+page = "display"
+label = "Performance overlay"
+description = "vkx's statistics drawn over the game: a bar across the top of the screen, the frame rate, frame timing, or everything (card memory, draw calls, shaders, storage). F9 in the game steps through Off, Top bar, FPS, Frame timing and Full. This picks the one a run starts with."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "bar", label = "Top bar" },
+  { value = "fps", label = "FPS" },
+  { value = "frame", label = "Frame timing" },
+  { value = "full", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HUD_CORNER"
+group = "window"
+page = "display"
+label = "Overlay corner"
+description = "The corner of the picture the performance overlay and the shader-building line sit in. Top bar is always at the top, and the corner then places only the shader-building line."
+default = "top-left"
+choices = [
+  { value = "top-left", label = "Top left" },
+  { value = "top-right", label = "Top right" },
+  { value = "bottom-left", label = "Bottom left" },
+  { value = "bottom-right", label = "Bottom right" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HUD_TRANSPARENCY"
+group = "window"
+page = "display"
+label = "Perf HUD background transparency"
+description = "Fade the performance overlay background without fading text or graphs. At 100% the background and border disappear."
+default = "10"
+choices = [
+  { value = "0", label = "0% (opaque)" },
+  { value = "10", label = "10% (default)" },
+  { value = "25", label = "25%" },
+  { value = "50", label = "50%" },
+  { value = "75", label = "75%" },
+  { value = "90", label = "90%" },
+  { value = "100", label = "100% (transparent)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_BUILD_NOTICE"
+group = "window"
+page = "display"
+label = "Shader building line"
+description = "Shows how many shaders vkx is building, even with the overlay off."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+
+[[switch]]
+var = "NVPRESENT_ENABLE_SMOOTH_MOTION"
+group = "window"
+page = "graphics"
+label = "Smooth Motion"
+description = "Limits the game to 30 fps. The NVIDIA driver then adds a generated frame between rendered frames, on RTX 40 series and newer. Off while vkx generates frames."
+default = ""
+choices = [
+  { value = "", label = "Off" },
+  { value = "1", label = "On" },
+]
+
+
+
+
+
+[[switch]]
+var = "NATIV64_CONSOLE_MODE"
+group = "console"
+page = "developer"
+section = "Console"
+label = "Console"
+description = "The console the game thinks it runs on. Series S crashes in the game's own code."
+default = ""
+choices = [
+  { value = "", label = "Series X (as before)" },
+  { value = "series-x", label = "Series X (told in the registry)" },
+  { value = "series-s", label = "Series S (smaller picture; crashed in run 28)" },
+]
+
+[[switch]]
+var = "NATIV64_PAD"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "Gamepad"
+description = "Whether the gamepad is read. Turn it off when a controller reports a stick pushed while nobody touches it and the character walks by itself. Keyboard and mouse still play."
+default = ""
+choices = [
+  { value = "", label = "Auto (SDL, then Linux input)" },
+  { value = "sdl", label = "SDL only" },
+  { value = "js", label = "Legacy js0" },
+  { value = "off", label = "Ignore the gamepad (keyboard and mouse only)" },
+]
+
+[[switch]]
+var = "NATIV64_PAD_PREFERRED"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "Controller for Play"
+description = "Detect connected controllers, then choose one. Automatic uses the first matching pad."
+default = ""
+choices = [{ value = "", label = "Automatic" }]
+
+# The empty direct-camera choice means On (compose.py); the window offers only Off and On.
+
+[[switch]]
+var = "NATIV64_VKX_MNK"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Direct mouse camera"
+description = "On sends captured mouse motion to the camera instead of the right stick. Shift plus movement sprints with the default direct bindings. F11 releases the pointer. Restart to change modes."
+default = ""
+choices = [
+  { value = "", label = "On (default)" },
+  { value = "0", label = "Off" }, { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PROMPTS"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Button prompts"
+description = "Keyboard shows keys for pad buttons using the active bindings at startup. PlayStation shows cross, circle, square, triangle, L1/R1/L2/R2, the touchpad and Options. Automatic picks PlayStation when a PlayStation pad is connected at startup. Animated prompts stay unchanged. Does not switch with the controller while playing or require the direct mouse camera."
+default = "auto"
+choices = [
+  { value = "", label = "Use environment (normally stock)" },
+  { value = "xbox", label = "Stock" }, { value = "keys", label = "Keyboard" },
+  { value = "playstation", label = "PlayStation" },
+  { value = "auto", label = "Automatic (PlayStation with a PlayStation pad)" },
+]
+
+[[switch]]
+var = "NATIV64_CONTROLS"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Keyboard map"
+description = "Which keys press which pad buttons. PC uses the usual PC keys (Shift sprint, Space jump, F vehicle)."
+default = ""
+choices = [
+  { value = "", label = "Classic" },
+  { value = "pc", label = "PC" },
+]
+
+[[switch]]
+var = "NATIV64_CONTROLS_INI"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Keyboard bindings file"
+description = "A controls.ini that rebinds the PC keyboard map. Setting one turns the PC map on."
+default = ""
+free = true
+choices = [
+  { value = "", label = "None" },
+]
+
+[[switch]]
+var = "NATIV64_MOUSE_DEADZONE"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Mouse look deadzone lift"
+description = "Lifts slow mouse motion over the stick deadzone of the game, so a slow sweep still turns the camera. 0.24 is the game's deadzone. The camera stops 40 ms after the mouse does."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "0.24", label = "0.24 (the game's deadzone)" },
+]
+
+[[switch]]
+var = "NATIV64_MOUSE_INVERT_Y"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Mouse look upside down"
+description = "Moving the mouse up looks down."
+default = ""
+choices = [
+  { value = "", label = "Off" },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_WHEEL_INVERT"
+group = "console"
+page = "controls"
+section = "Keyboard and mouse"
+label = "Mouse wheel turned around"
+description = "With the PC map: the wheel away from you taps d-pad right instead of left."
+default = ""
+choices = [
+  { value = "", label = "Off" },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_CHEATS"
+group = "gameplay"
+page = "sound"
+label = "Cheats"
+description = "Adds a Cheats page to the F10 menu. Money from it stays in your save."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_WEATHER"
+group = "gameplay"
+page = "sound"
+label = "Starting weather"
+description = "Holds this weather from the start of each game you load. Live leaves it to the game's forecast. With Cheats on, the Cheats page can change it or hand it back to the game."
+default = ""
+choices = [
+  { value = "", label = "Live", aliases = ["live"] },
+  { value = "sunny", label = "Sunny" },
+  { value = "clear", label = "Clear" },
+  { value = "cloudy", label = "Cloudy" },
+  { value = "overcast", label = "Overcast" },
+  { value = "rain", label = "Rain" },
+  { value = "fog", label = "Fog" },
+]
+
+
+[[switch]]
+var = "NATIV64_RUMBLE"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "Gamepad rumble"
+description = "Send rumble to the selected controller. SDL drives pads it opens. Linux joystick and event input use kernel force feedback."
+default = "1"
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_DS_TRIGGERS"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense adaptive triggers"
+description = "Let the game control L2 and R2 on the selected DualSense or DualSense Edge. Requires write access to the pad's hidraw device. Gamepad rumble is separate."
+default = "1"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "Game controlled" },
+]
+
+[[switch]]
+var = "NATIV64_DS_LIGHTBAR"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense light bar"
+description = "Let the game set the light bar, choose a fixed colour or type RRGGBB. Requires write access to the selected pad's hidraw device. Game controlled resets to dim blue on exit."
+default = "title"
+free = true
+choices = [
+  { value = "", label = "As the pad has it" },
+  { value = "title", label = "Game controlled" },
+  { value = "red", label = "Red" },
+  { value = "amber", label = "Amber" },
+  { value = "magenta", label = "Magenta" },
+  { value = "white", label = "White" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_DS_HAPTICS"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense haptics"
+description = "Play the game's haptic effects on a DualSense or DualSense Edge connected by USB cable. The pad's sound card must be in a 4-channel profile (Analog Surround 4.0). Bluetooth pads get rumble only."
+default = "1"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "On (USB)" },
+]
+
+[[switch]]
+var = "NATIV64_DS_SPEAKER"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense speaker"
+description = "Play the sounds the PS5 version sends to the controller, such as the police scanner, on a USB DualSense's speaker. Needs DualSense haptics on. Without a USB pad they play from your speakers as usual. Experimental."
+default = "0"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "On (USB, experimental)" },
+]
+
+[[switch]]
+var = "NATIV64_DS_NOTCH"
+group = "console"
+page = "controls"
+section = "Controller"
+label = "DualSense throttle notch"
+description = "Add the PS5 version's point of resistance on R2 while driving. Needs DualSense adaptive triggers on. Experimental."
+default = "0"
+choices = [
+  { value = "0", label = "Off" },
+  { value = "1", label = "On (experimental)" },
+]
+
+# Sound: the console's DSP streams (2026-11-29). Run 43's log: the title uses nine of them.
+
+[[switch]]
+var = "NATIV64_AUDIO_BUFFER_MS"
+group = "console"
+page = "sound"
+label = "Audio buffer"
+description = "Try 60 ms if sound crackles in busy scenes. A smaller buffer reduces audio delay. Restart to change it."
+default = "40"
+choices = [
+  { value = "30", label = "30 ms" },
+  { value = "40", label = "40 ms" },
+  { value = "60", label = "60 ms" },
+]
+
+[[switch]]
+var = "NATIV64_AUDIO_DIAGNOSTICS"
+group = "console"
+page = "sound"
+label = "Audio clipping diagnostics"
+description = "Log the final mix peak before limiting, samples above full scale and affected 10 ms periods every five seconds. Does not record sound or change the volume."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_DSP"
+group = "console"
+page = "sound"
+label = "DSP sound (TVs, phone calls, radios, reverb)"
+description = "Plays the sound the game sends through the console's sound processor. Off mutes it."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "On" },
+  { value = "0", label = "Off (as before)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DSP_CONVOLVE"
+group = "console"
+page = "developer"
+section = "Console"
+label = "DSP sound computed"
+description = "Off answers the DSP calls with silence, to tell a call fault from a sound fault."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "On" },
+  { value = "0", label = "Off (silence)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DSP_GAIN"
+group = "console"
+page = "sound"
+label = "DSP sound level"
+description = "Volume of the DSP sound next to the rest."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "2 (as written)" },
+  { value = "1", label = "1 (half)" },
+  { value = "3", label = "3" },
+  { value = "4", label = "4 (double)" },
+]
+
+# Diagnostics
+
+
+
+
+
+[[switch]]
+id = "hang-watch"
+group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
+label = "Hang watcher"
+description = "After 20 seconds without progress, record thread states and ask gdb for stacks. Saves up to two reports per run."
+default = "off"
+apply = "hang-watch"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_AMDGPU_STEER"
+group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
+label = "Radeon memory steering"
+description = "Off, vkx only logs the kernel's figures for evicted video memory and GTT use. On, they also shrink vkx's video memory budget when the card runs short. Leave it Off until a run's log shows the figures are right."
+default = "off"
+experiment = true
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CARRY_GUARD"
+group = "diagnostics"
+page = "advanced"
+section = "Diagnostics"
+label = "Radeon carry guard"
+description = "Works around a Mesa shader compiler bug that can move a memory address by 4 GiB. vkx tests for the bug at start and adds the guard only if the driver has it. Off is for measuring what the guard costs, and needs a new Prepare."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+
+# Settings named by the review of upstream's pull requests (2026-11-28). All default to what
+# the renderer does when the variable is not set.
+
+
+
+[[switch]]
+var = "NATIV64_APU_MAP_ONE_ARG"
+group = "console"
+page = "developer"
+section = "Console"
+label = "Sound: XMA voices (music and most effects)"
+description = "Fixes the address call that the game's music and most sound effects need. Off goes back to the older call."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_XAPU_WORKER"
+group = "console"
+page = "developer"
+section = "Console"
+label = "Sound: Opus decoding on its own thread"
+description = "Decodes Opus sound on a thread of its own, as the console does. Off decodes it inside the game's call."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "On", aliases = ["1"] },
+  { value = "0", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_THREAD_AFFINITY"
+group = "console"
+page = "sound"
+label = "Apply the title's thread affinity"
+description = "Off by default because pinning threads hurt performance for some players. Off lets Linux choose the CPUs; the title can still read back the masks it requested. On pins threads to those CPUs."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_CPU_LIMIT"
+group = "console"
+page = "sound"
+label = "Processors the game sees"
+description = "How many processors the game is told about, from 1 to 31. Default: all but one."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Automatic (all but one)", aliases = ["auto"] },
+  { value = "8", label = "8" },
+  { value = "12", label = "12" },
+  { value = "16", label = "16" },
+  { value = "20", label = "20" },
+  { value = "24", label = "24" },
+  { value = "31", label = "31 (most)" },
+]
+
+
+
+
+
+
+[[switch]]
+var = "NATIV64_TITLE_FIXES"
+group = "gameplay"
+page = "sound"
+section = "Fixes from the shared port"
+label = "Game bug fixes"
+description = "19 fixes for bugs the console version also has: animals, AI stalls, GPS, turrets, and weather that sticks for days or changes all at once after a mission."
+default = ""
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_THREAD_PRIORITY"
+group = "console"
+page = "developer"
+section = "Console"
+label = "Thread priorities the game asks for"
+description = "Gives the game's threads the priorities it asks for."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_LOW_PRIORITY"
+group = "console"
+page = "developer"
+section = "Console"
+label = "Low priority for file loading"
+description = "Runs the file loading threads at the game's lowest priority. It can help on processors with few cores. Loading can take longer."
+default = ""
+experiment = true
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1", label = "On" },
+]
+
+[[switch]]
+id = "owner-durables"
+group = "gameplay"
+page = "advanced"
+section = "Add-ons"
+label = "Offline add-ons"
+description = "Manage your Store IDs under Owned products. Base game only ignores the saved list without deleting it."
+apply = "local-file"
+default = "owned"
+choices = [{value = "owned", label = "Owned add-ons"}, {value = "base", label = "Base game only"}]
+
+[[switch]]
+var = "NATIV64_VKX_VIGNETTE"
+group = "engine"
+page = "graphics"
+section = "Effects"
+label = "Vignette"
+description = "Off removes the dark edges and the screen colour gradient. Restart the game to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DEPTH_OF_FIELD"
+group = "engine"
+page = "graphics"
+section = "Effects"
+label = "Depth of field"
+description = "Off disables the camera focus blur. Restart the game to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HEAT_HAZE"
+group = "engine"
+page = "graphics"
+section = "Effects"
+label = "Heat haze"
+description = "Off disables the distortion caused by hot air. Restart the game to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HDR"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "HDR"
+description = "Auto follows the display, except on GeForce RTX 30 and 40 series where it uses SDR. Choose On to request HDR explicitly."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_VSYNC"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "VSync"
+description = "Auto lets vkx pace frames itself. On waits for the display's refresh, which can smooth uneven frame times on screens without VRR, with a little more input lag. Off never waits."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_INTERFACE_PLANE"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Menu and HUD scaling"
+description = "Fit menus, the map and HUD to your screen without changing game resolution. Off can make them too large at 1080p or 1440p. At 4K, On keeps the interface separate during frame generation. Restart to apply."
+default = "on"
+choices = [
+  { value = "on", label = "On: fit to screen" },
+  { value = "off", label = "Off: unscaled" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PRESET"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Graphics preset"
+description = "The game's graphics preset under vkx. Medium is the game's own and changes nothing."
+default = "medium"
+choices = [
+  { value = "medium", label = "Medium (the game's)" },
+  { value = "low", label = "Low" },
+  { value = "series_s", label = "Series S" },
+  { value = "high", label = "High" },
+  { value = "very_high", label = "Very high" },
+  { value = "ultra", label = "Ultra" },
+  { value = "ps5_pro", label = "PS5 Pro" },
+  { value = "safe_mode", label = "Safe mode" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_ADAPTIVE_RES"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Adaptive resolution"
+description = "Measures how hard the graphics card works and picks a render resolution that keeps the frame rate steady. It never goes above the upscaler's own resolution. Takes effect from the next start."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_MOTION_FG"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Frame interpolation"
+description = "Generate frames between rendered frames. Motion and AMD FSR work with FSR, XeSS or preset M. Intel XeFG and Apex Neural Rendering also work with DLSS upscaling. Only one generator can run at a time."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "Motion 2x (experimental)" },
+  { value = "amd", label = "AMD FSR 2x (experimental)" },
+  { value = "xefg", label = "Intel XeFG 2x (experimental)" },
+  { value = "radeon", label = "DLSS-G 2x on Radeon (experimental)" },
+  { value = "anr", label = "ANR FG 2x (beta)" },
+  { value = "anr3", label = "ANR FG 3x (beta)" },
+  { value = "anr4", label = "ANR FG 4x (beta)" },
+  { value = "anr5", label = "ANR FG 5x (beta)" },
+  { value = "anr6", label = "ANR FG 6x (beta)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_ANTI_LAG"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "AMD Anti-Lag"
+description = "Holds the game's input until the card is ready, so frames don't queue up and controls respond sooner. On uses vkx's own pacer on Mesa (RADV), which keeps working with frame interpolation. The driver's Anti-Lag 2 turns off while frames are interpolated."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+  { value = "vkx", label = "vkx pacer" },
+  { value = "driver", label = "Driver's Anti-Lag 2" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_REFLEX"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "NVIDIA Reflex"
+description = "On limits the number of frames waiting for the GPU. Off can increase input lag. Boost asks the GPU to keep its clocks high."
+default = "on"
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+  { value = "boost", label = "On + Boost" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_FG"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "DLSS frame generation"
+description = "DLSS frame generation under vkx. 2x adds one frame for each game frame, 6x adds five."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "2x", label = "2x" },
+  { value = "3x", label = "3x" },
+  { value = "4x", label = "4x" },
+  { value = "5x", label = "5x" },
+  { value = "6x", label = "6x" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FG_PACING"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Space generated frames"
+description = "With ANR or DLSS frame generation, try On if frames arrive in bursts. Software spacing can add latency."
+default = "off"
+experiment = true
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FG_CUT_HOLD"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Hold frames at scene cuts"
+description = "With ANR frame generation, show the rendered frame instead of a generated one when the picture cuts to a new scene, so no frame blends two shots. Restart to apply."
+default = "on"
+experiment = true
+choices = [
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_RR"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "DLSS ray reconstruction"
+description = "Lets DLSS denoise the game's ray-traced lighting. Needs Upscaler set to DLSS."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_RR_PRETRANSP"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "DLSS sees smoke and glass separately"
+description = "Gives DLSS the picture from before smoke, dust and glass are drawn, so it treats them apart. Needs Upscaler set to DLSS."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_NR"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "DLSS neural rendering"
+description = "DLSS 5 neural rendering under vkx. It needs the file below."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_NR_DLL"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Neural rendering file"
+description = "The DLSS 5 file nvngx_dlssnr.dll, from a game you own. Not set: the runner finds it."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Not set" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SHADERS"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Shaders"
+description = "vkx translates the game's shaders. On GeForce RTX 50-series cards you can type the full path of a custom shader folder instead."
+default = "off"
+free = true
+choices = [
+  { value = "off", label = "Translated" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SPLIT_GEOMETRY"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Split geometry"
+description = "Runs six heavy geometry-pass programs in two parts so more of their work can be in flight on the GPU. It learns which programs are safe to split as you play, so the first run after a Prepare splits little and later runs split most. Auto and On are the same. Restart to apply."
+experiment = true
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SPLIT_LISTS"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Split geometry lists"
+description = "Optional. A folder with program lists (storefree.txt and nobufwrite.txt) that make Split geometry stricter than what it learns. Empty: a split-geometry folder beside the custom shader folder, if there is one. Restart to apply."
+experiment = true
+default = ""
+free = true
+choices = [
+  { value = "", label = "Beside the shader folder" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_RT_POOL_UNALIAS"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Ray tracing pool overlap"
+description = "Keeps ray-tracing buffers the GPU may use at the same time out of shared memory, so the graphics and compute queues wait on each other less. Uses more video memory (about 300 MB at 3440x1440). Auto turns it on for cards with 16 GB or more and off for 12 GB and smaller. Restart to apply."
+experiment = true
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "on", label = "On" },
+  { value = "off", label = "Off" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DLSS_COMPUTE"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "DLSS on the compute queue"
+description = "Runs DLSS on the compute queue, overlapping the next frame's work. Known broken: with Ray Reconstruction it flashes and draws squares, and it was slower on an RTX 5090. For testing only. Only without frame generation: with it on, DLSS stays on the graphics queue. Restart to apply."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TEXTURE_LOD_BIAS"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Texture LOD bias"
+description = "For testing foliage that flickers below full render resolution. Samples textures with mipmaps sharper by the amount chosen, on top of the game's own setting. Auto uses the upscaler's render scale (about -0.58 at 67%, -1 at 50%) and does nothing without an upscaler. Sharper textures can shimmer more on their own. Restart to apply."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "auto", label = "Auto (from the render scale)" },
+  { value = "-0.5", label = "-0.5" },
+  { value = "-1", label = "-1" },
+  { value = "-1.5", label = "-1.5" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PROVEN_PATHS"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Safe Vulkan Paths"
+description = "Sends work to the GPU the way vkd3d-proton does where vkx can: state resent before compute shaders, no NVIDIA-only loads and simpler shader control flow. Always on for GeForce RTX 30 and 40 series. The slower checks it used to bring (Graphics state refresh and Guard indirect dispatches) are now on the Developer page and in the RTX 30/40 diagnostics profile. Run Prepare again after changing it."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CUSTOM_SCOPE"
+group = "engine"
+page = "graphics"
+section = "vkx"
+label = "Custom shader stages"
+description = "Mixed uses Custom compute shaders and translates every graphics stage. Run Prepare after changing this. There is no effect with Translated shaders."
+default = "all"
+experiment = true
+choices = [
+  { value = "all", label = "All available" },
+  { value = "compute", label = "Mixed (compute only)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_REEMIT"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Graphics state refresh"
+description = "Diagnostics. Auto is off. Compatibility resends graphics state before draws; Full also refreshes shader parameters before the current draw. Both cost performance. The RTX 30/40 diagnostics profile uses Compatibility."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "off", label = "Off" },
+  { value = "reported", label = "Compatibility" },
+  { value = "all", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_INDIRECT_GUARD"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Guard indirect dispatches"
+description = "Diagnostics. Auto is off. Skips compute dispatches with more than 65,535 groups on any axis, at the cost of an extra pass before each indirect dispatch. Unlike full validation, this does not trace writers or check draws. The RTX 30/40 diagnostics profile turns it on."
+default = "auto"
+choices = [
+  { value = "auto", label = "Auto" },
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_DESCRIPTOR_GUARD"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Guard descriptor indices"
+description = "Redirect out-of-range descriptor array indices to slot zero and log counts. May hide objects. Requires separate pipeline compilation."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HEAP_WATCH"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Check heap reads"
+description = "Check the descriptor buffer length and word offsets when Custom shaders read it. Logs discrepancies without changing the requested word."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_NO_UPDATE_COMPACTION"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Skip compaction for dynamic geometry"
+description = "Build updateable ray tracing geometry without compaction. May use more video memory."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_LOOP_GUARD"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Stop on long shader loops"
+description = "Translated shaders only. End runaway loops and report the program and instruction. May stop valid long loops."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SAMPLER_FAULTS"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Stop on unwritten samplers"
+description = "Translated shaders only. Stop and report the program when it samples through an unwritten sampler."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_INDIRECT_SENTINEL"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Indirect dispatch validation"
+description = "Checks indirect draw and dispatch counts before running them. Skips excessive work and logs it. This disables some batching and can slow rendering or leave objects missing."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_MINIMAP_ZOOM"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Minimap zoom"
+description = "Adjust the map inside the radar in 10% steps. Level 5 keeps the game's zoom. Restart to apply."
+default = "5"
+choices = [
+  { value = "1", label = "1 (60%)" },
+  { value = "2", label = "2 (70%)" },
+  { value = "3", label = "3 (80%)" },
+  { value = "4", label = "4 (90%)" },
+  { value = "5", label = "5 (100%)" },
+  { value = "6", label = "6 (110%)" },
+  { value = "7", label = "7 (120%)" },
+  { value = "8", label = "8 (130%)" },
+  { value = "9", label = "9 (140%)" },
+  { value = "10", label = "10 (150%)" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FOV"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Field of view"
+description = "The camera's vertical field of view in degrees, from 30 to 120. Choose one or type a number."
+default = ""
+free = true
+choices = [
+{ value = "", label = "Game's" },
+{ value = "60", label = "60" },
+{ value = "70", label = "70" },
+{ value = "75", label = "75" },
+{ value = "80", label = "80" },
+{ value = "90", label = "90" },
+{ value = "100", label = "100" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FOV_SCALE"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Field of view scale"
+description = "Widens or narrows the game's own field of view, from 50% to 180%. Choose one or type a number."
+default = ""
+free = true
+choices = [
+{ value = "", label = "100% (game's)" },
+{ value = "90", label = "90%" },
+{ value = "110", label = "110%" },
+{ value = "115", label = "115%" },
+{ value = "125", label = "125%" },
+{ value = "150", label = "150%" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_GI_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Global illumination"
+description = "Global illumination on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SHADOW_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Shadows"
+description = "Shadows on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_RT_SHADOWS"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Ray-traced shadows"
+description = "Ray-traced shadows on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "off", label = "Off" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_REFLECTION_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Reflections"
+description = "Reflections on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_HAIR_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Hair"
+description = "Hair on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TESSELLATION"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Tessellation"
+description = "Tessellation on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_VOLUMETRICS_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Volumetric lighting"
+description = "Volumetric lighting on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_BVH_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Ray-tracing detail"
+description = "Ray-tracing detail on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TEXTURE_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Texture streaming"
+description = "Texture streaming on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TERRAIN_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Terrain"
+description = "Terrain on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_TREE_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Trees"
+description = "Trees on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_GRASS_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Grass"
+description = "Grass on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_WATER_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Water"
+description = "Water on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PARTICLE_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Particles"
+description = "Particles on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_POPULATION_DENSITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Population density"
+description = "Population density on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_AI_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Pedestrian and driver AI"
+description = "Pedestrian and driver AI on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PHYSICS_QUALITY"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Physics"
+description = "Physics on top of the graphics preset. Preset's keeps what the preset chose."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "low", label = "Low" },
+{ value = "medium", label = "Medium" },
+{ value = "high", label = "High" },
+{ value = "ultra", label = "Ultra" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_MOTION_BLUR"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Motion blur"
+description = "The game's motion blur, on top of the graphics preset."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "off", label = "Off" },
+{ value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_SHARPEN"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Sharpening"
+description = "The game's own sharpening pass, on top of the graphics preset. DLSS has no sharpening of its own."
+default = ""
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "off", label = "Off" },
+{ value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_LOD_SCALE"
+group = "engine"
+page = "graphics"
+section = "vkx game settings"
+label = "Level of detail"
+description = "How far away objects keep their detail, from 25% to 300%. Higher costs more. Choose one or type a number."
+default = ""
+free = true
+choices = [
+{ value = "", label = "Preset's" },
+{ value = "75", label = "75%" },
+{ value = "100", label = "100%" },
+{ value = "125", label = "125%" },
+{ value = "150", label = "150%" },
+{ value = "200", label = "200%" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CHECKING"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "GPU memory checking"
+description = "Turns on vkx's GPU memory write guards and extra checks. Runs are slow with it."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FAULT_HISTORY"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "GPU resource history"
+description = "Records recent memory and command activity and the last streaming page bindings for crash reports. Disables compute batching and may change timing."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_FAULT_CHECKPOINTS"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "GPU checkpoints"
+description = "Adds progress markers on supported NVIDIA drivers to help identify where rendering stopped. Disables compute batching and can slow the game down."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_BREADCRUMBS"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "GPU breadcrumbs"
+description = "How much progress to record for a GPU hang. List marks segment ends. Full tracks individual operations and can slow the game down."
+default = "list"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "list", label = "List" },
+  { value = "full", label = "Full" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PERFORMANCE_HISTORY"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Performance history"
+description = "Keep the last 60 seconds of frame timings during Play. Open History to review or export them. Shift+F7 records a separate sample even when this is off."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_PUSH_HISTORY"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Push history"
+description = "Keep the constants each compute shader received. A freeze or crash report then lists them for the shaders that never finished."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_NV_DIAGNOSTICS"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "NVIDIA crash details"
+description = "NVIDIA only. Turn on the driver's own crash tracking and save its crash dump with the report. Slower."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_COMPUTE_REEMIT"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Resend compute state"
+description = "Test for RTX 30 and 40 series. Bind everything again before every compute shader. Slower."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_NULL_TABLE_GUARD"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Guard empty tables"
+description = "Test for RTX 30 and 40 series. Give shaders zeros instead of address 0 for tables that are not set yet, and log each case."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_VKX_CAPTURE"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Frame capture (F7)"
+description = "F7 records the draws under the centre of the screen to a folder the log names. Needs a native render scale."
+default = "off"
+choices = [
+  { value = "off", label = "Off" },
+  { value = "on", label = "On" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_CACHE_MB"
+group = "engine"
+page = "developer"
+section = "vkx"
+label = "Storage read cache"
+description = "Uses up to this much RAM to keep unpacked game data, which can shorten repeated loads. Do not use it with little free RAM. Off uses none. Choose a size or type a number of MB."
+default = ""
+free = true
+choices = [
+  { value = "", label = "Off", aliases = ["0"] },
+  { value = "1024", label = "1 GB" },
+  { value = "2048", label = "2 GB" },
+  { value = "4096", label = "4 GB" },
+  { value = "8192", label = "8 GB" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_INFLATE_STORE"
+group = "engine"
+page = "developer"
+section = "Cached textures"
+label = "Cached textures"
+description = "Keeps the unpacked texture and world data on disk as the game reads it, so later loads copy it instead of unpacking it again. Auto turns it on for processors with 8 cores or fewer when the drive has 30 GB free. The Cached Textures page shows the folder and size, and deletes the cache."
+default = ""
+choices = [
+  { value = "", label = "Auto" },
+  { value = "1", label = "On", aliases = ["on"] },
+  { value = "0", label = "Off", aliases = ["off"] },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_INFLATE_STORE_MAX_GB"
+group = "engine"
+page = "developer"
+section = "Cached textures"
+label = "Cached textures size limit"
+description = "The cache stops growing at this size, in GB. A run also stops writing when the drive would have less than 10 GB free. 0 keeps the cache as it is and only reads it."
+default = ""
+free = true
+choices = [
+  { value = "", label = "200 GB" },
+  { value = "50", label = "50 GB" },
+  { value = "100", label = "100 GB" },
+  { value = "400", label = "400 GB" },
+  { value = "0", label = "Read only" },
+]
+
+[[switch]]
+var = "NATIV64_STORAGE_INFLATE_STORE_OPEN_FILES"
+group = "engine"
+page = "developer"
+section = "Cached textures"
+label = "Cached textures open files"
+description = "How many cache files a run keeps open at once (at least 8). The others close and open again when the game reads them, which costs about a microsecond. More open files count against the system's open-file limit: raise that limit before raising this. A run keeps at most a quarter of its open-file limit."
+default = ""
+free = true
+choices = [
+  { value = "", label = "64" },
+  { value = "128", label = "128" },
+  { value = "256", label = "256" },
+  { value = "1024", label = "1024" },
+]

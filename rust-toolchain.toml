@@ -1,0 +1,5 @@
+[toolchain]
+# The toolchain the port is built and tested with. build.sh installs it with rustup when
+# rustup is there; a distribution's Rust 1.88 or later works too.
+channel = "1.100.1"
+profile = "minimal"

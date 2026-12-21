@@ -1,0 +1,3714 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 18:31:02 +0000
+Subject: [PATCH 10/11] Linux: the Windows core runs the Linux core
+
+libvise_core.so is now core_dll.cpp built for Linux (VISE_CORE_LINUX) instead
+of the separate linux_core_preload.cpp, so every feature of the Windows core
+comes along: VISE's natives (hint, prompt text, text labels, phone messages,
+outfits, vehicles, peds, objects, items, cash, wardrobe, subtitles, objective
+text, timecycle), the script-thread scheduler, spawn interceptor, anim pose and
+shop bridges, story flow and save hold, save blob, native watches and tracer,
+game watchdog stop, and the game UI.
+
+win32_shim_linux answers the few Windows calls it makes (VirtualQuery from
+/proc/self/maps, PE headers, ReadProcessMemory, the TEB on GS). Linux keeps
+its own: the image found in /proc/self/maps, .so plugins, the overlay host
+exports, VISE_ROOT_DIR and the constructor start. DevBridge, the DX12 overlay
+and ViceHook (Windows DLLs) are not part of it.
+
+Every pointer to the game's code and every function the game calls now has
+VISE_GAME_ABI (vise/game_abi.hpp); the compiler checked assignments, casts
+were classified by hand, test fakes follow. HRESULT is 32 bits. The save
+blob refuses image base 0. Tests: 154/154 on Linux, including the save blob
+import test, now run on Linux.
+---
+ adapters/linux_preload/CMakeLists.txt        |   7 +-
+ core/CMakeLists.txt                          |   1 +
+ core/include/vise/cash.hpp                   |  27 +-
+ core/include/vise/clothing_inventory.hpp     |  15 +-
+ core/include/vise/frag_breaking.hpp          |  10 +-
+ core/include/vise/game_abi.hpp               |   9 +
+ core/include/vise/game_ui_runtime.hpp        |   8 +-
+ core/include/vise/hud_hint.hpp               |  17 +-
+ core/include/vise/interaction_text.hpp       |   7 +-
+ core/include/vise/item_give.hpp              |   5 +-
+ core/include/vise/model_outfits.hpp          |   7 +-
+ core/include/vise/object_spawn.hpp           |   5 +-
+ core/include/vise/objective_text.hpp         |  13 +-
+ core/include/vise/outfit_collections.hpp     |   3 +-
+ core/include/vise/outfit_items.hpp           |   7 +-
+ core/include/vise/ped_spawn.hpp              |   5 +-
+ core/include/vise/story_flow.hpp             |   2 +-
+ core/include/vise/subtitle.hpp               |   9 +-
+ core/include/vise/text_labels.hpp            |   7 +-
+ core/include/vise/text_messages.hpp          |  13 +-
+ core/include/vise/vehicle_create.hpp         |   3 +-
+ core/src/cash.cpp                            |  43 +-
+ core/src/clothing_inventory.cpp              |  14 +-
+ core/src/core_dll.cpp                        | 463 ++++++++++++++++---
+ core/src/frag_breaking.cpp                   |   8 +-
+ core/src/hud_hint.cpp                        |  18 +-
+ core/src/interaction_text.cpp                |  10 +-
+ core/src/item_give.cpp                       |   2 +-
+ core/src/model_outfits.cpp                   |   6 +-
+ core/src/object_spawn.cpp                    |   4 +-
+ core/src/objective_text.cpp                  |  14 +-
+ core/src/outfit_collections.cpp              |   4 +-
+ core/src/outfit_items.cpp                    |   6 +-
+ core/src/ped_spawn.cpp                       |   4 +-
+ core/src/save_blob.cpp                       |  24 +-
+ core/src/story_flow.cpp                      |  30 +-
+ core/src/subtitle.cpp                        |  14 +-
+ core/src/text_labels.cpp                     |   8 +-
+ core/src/text_messages.cpp                   |  12 +-
+ core/src/vehicle_create.cpp                  |   4 +-
+ core/src/vehicle_labels.inc                  |   4 +-
+ core/src/win32_shim_linux.cpp                | 321 +++++++++++++
+ core/src/win32_shim_linux.hpp                | 247 ++++++++++
+ core/tests/bank_balance_tests.cpp            |  14 +-
+ core/tests/clothing_inventory_tests.cpp      |  12 +-
+ core/tests/item_give_tests.cpp               |   8 +-
+ core/tests/object_spawn_tests.cpp            |  14 +-
+ core/tests/ped_spawn_tests.cpp               |  10 +-
+ core/tests/subtitle_tests.cpp                |  12 +-
+ hosts/test-host/CMakeLists.txt               |   1 +
+ hosts/test-host/cash_tests.cpp               |  26 +-
+ hosts/test-host/hud_hint_tests.cpp           |  16 +-
+ hosts/test-host/interaction_text_tests.cpp   |   6 +-
+ hosts/test-host/model_outfits_tests.cpp      |   6 +-
+ hosts/test-host/objective_text_tests.cpp     |  12 +-
+ hosts/test-host/outfit_collections_tests.cpp |   2 +-
+ hosts/test-host/outfit_items_tests.cpp       |   6 +-
+ hosts/test-host/ped_holder_tests.cpp         |   8 +-
+ hosts/test-host/save_blob_tests.cpp          |  14 +-
+ hosts/test-host/spawn_intercept_tests.cpp    |   6 +-
+ hosts/test-host/text_labels_tests.cpp        |   6 +-
+ hosts/test-host/text_messages_tests.cpp      |  14 +-
+ hosts/test-host/vehicle_create_tests.cpp     |   2 +-
+ 63 files changed, 1304 insertions(+), 331 deletions(-)
+ create mode 100644 core/include/vise/game_abi.hpp
+ create mode 100644 core/src/win32_shim_linux.cpp
+ create mode 100644 core/src/win32_shim_linux.hpp
+
+diff --git a/adapters/linux_preload/CMakeLists.txt b/adapters/linux_preload/CMakeLists.txt
+index 4bcb790..f795320 100644
+--- a/adapters/linux_preload/CMakeLists.txt
++++ b/adapters/linux_preload/CMakeLists.txt
+@@ -24,8 +24,10 @@ endif()
+ if(UNIX AND NOT APPLE)
+     find_package(Threads REQUIRED)
+ 
++    # The Windows core (core/src/core_dll.cpp) built for Linux: the title is a Windows image
++    # run natively, so the same worker, natives and hooks apply (see VISE_CORE_LINUX there).
+     add_library(vise_linux_core_preload SHARED
+-        linux_core_preload.cpp
++        "${PROJECT_SOURCE_DIR}/core/src/core_dll.cpp"
+     )
+     set_target_properties(vise_linux_core_preload PROPERTIES
+         OUTPUT_NAME "vise_core"
+@@ -36,10 +38,13 @@ if(UNIX AND NOT APPLE)
+     target_compile_definitions(vise_linux_core_preload PRIVATE
+         _GNU_SOURCE
+         VISE_BUILDING_CORE_DLL
++        VISE_CORE_HAS_DX12_OVERLAY=0
+     )
++    target_include_directories(vise_linux_core_preload PRIVATE "${PROJECT_SOURCE_DIR}/core/src")
+     target_link_libraries(vise_linux_core_preload PRIVATE
+         vise::linux_preload_portable
+         vise::offline_core
++        vise::compat_vicehook_headers
+         vise::luau_host_api
+         ${CMAKE_DL_LIBS}
+         Threads::Threads
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index 447f7bd..68bebaf 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -48,6 +48,7 @@ add_library(vise_offline_core STATIC
+     src/plugin_binary.cpp
+     src/pattern_scanner.cpp
+     src/picture_decode_stb.cpp
++    src/win32_shim_linux.cpp
+     src/ped_spawn.cpp
+     src/process_scanner.cpp
+     src/profile.cpp
+diff --git a/core/include/vise/cash.hpp b/core/include/vise/cash.hpp
+index cf0363e..7e02e0d 100644
+--- a/core/include/vise/cash.hpp
++++ b/core/include/vise/cash.hpp
+@@ -26,6 +26,7 @@
+ // the new totals and notifies the UI of each changed field, as the script
+ // does. When no object holds the old totals nothing is written.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/native_registry.hpp>
+ 
+@@ -49,11 +50,11 @@ inline constexpr int64_t cash_max_balance = 999999999;
+ // multi-stack collector); the context's first field is where the first
+ // matching item is stored on the `find_first` path.
+ struct CashGame {
+-    void* (*local_inventory)() = nullptr;
+-    const void* (*item_definition)(uint32_t pathset) = nullptr;
+-    void (*for_each)(void* inventory, const void* definition, void* context) = nullptr;
++    void* (VISE_GAME_ABI* local_inventory)() = nullptr;
++    const void* (VISE_GAME_ABI* item_definition)(uint32_t pathset) = nullptr;
++    void (VISE_GAME_ABI* for_each)(void* inventory, const void* definition, void* context) = nullptr;
+     void* find_first = nullptr;
+-    int64_t (*quantity_sum)(void* inventory, uint32_t item, uint32_t pathset) = nullptr;
++    int64_t (VISE_GAME_ABI* quantity_sum)(void* inventory, uint32_t item, uint32_t pathset) = nullptr;
+     // Where the game keeps its script memory's base, and the memory's size.
+     const uintptr_t* script_memory = nullptr;
+     std::size_t script_memory_size = 0u;
+@@ -64,19 +65,19 @@ struct CashGame {
+     // transaction, and native HUD wallet-updated broadcast.
+     void* callback_copy = nullptr;
+     void* callback_destroy = nullptr;
+-    void* (*item_lookup)(const void* items, uint16_t count, uint32_t name_hash,
++    void* (VISE_GAME_ABI* item_lookup)(const void* items, uint16_t count, uint32_t name_hash,
+                          uint32_t variant) = nullptr;
+-    uint32_t (*inventory_ready)(uint32_t inv_id, uint64_t storage) = nullptr;
++    uint32_t (VISE_GAME_ABI* inventory_ready)(uint32_t inv_id, uint64_t storage) = nullptr;
+     void* const* inventory_manager = nullptr;
+-    void* (*inventory_by_id)(void* manager, uint32_t inv_id) = nullptr;
+-    void (*pay_credit)(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amount,
++    void* (VISE_GAME_ABI* inventory_by_id)(void* manager, uint32_t inv_id) = nullptr;
++    void (VISE_GAME_ABI* pay_credit)(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amount,
+                        uint32_t reason, const uint8_t* flags) = nullptr;
+     const uint32_t* no_transaction_id = nullptr;
+-    int64_t (*get_cash_total)() = nullptr;
+-    int64_t (*get_bank_total)() = nullptr;
+-    int64_t (*get_stash_total)() = nullptr;
+-    int64_t (*get_all_total)() = nullptr;
+-    void (*hud_wallet_updated)(int64_t total, int64_t cash, int64_t stash, int64_t bank) = nullptr;
++    int64_t (VISE_GAME_ABI* get_cash_total)() = nullptr;
++    int64_t (VISE_GAME_ABI* get_bank_total)() = nullptr;
++    int64_t (VISE_GAME_ABI* get_stash_total)() = nullptr;
++    int64_t (VISE_GAME_ABI* get_all_total)() = nullptr;
++    void (VISE_GAME_ABI* hud_wallet_updated)(int64_t total, int64_t cash, int64_t stash, int64_t bank) = nullptr;
+ };
+ 
+ // Null when the game's code at the functions used is what 1.0.2.1 has
+diff --git a/core/include/vise/clothing_inventory.hpp b/core/include/vise/clothing_inventory.hpp
+index 09fc10d..e29f54b 100644
+--- a/core/include/vise/clothing_inventory.hpp
++++ b/core/include/vise/clothing_inventory.hpp
+@@ -21,6 +21,7 @@
+ // resolves as the single-cell form. A non-zero high cell is only a ped
+ // handle and is never reread as an inventory id.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -107,16 +108,16 @@ inline constexpr std::array<uint8_t, 16> clothing_mirror_add_prologue_1_0_2_1 =
+     0x38u, 0x48u, 0x89u, 0xD3u, 0x48u, 0x89u, 0xCAu, 0x48u};
+ 
+ struct ClothingInventoryGame {
+-    void* (*local_inventory)() = nullptr;
+-    void* (*inventory_from_ecs_id)(uint32_t ecs_id) = nullptr;
+-    void* (*ped_from_handle)(const uint64_t* handle_16b) = nullptr;
++    void* (VISE_GAME_ABI* local_inventory)() = nullptr;
++    void* (VISE_GAME_ABI* inventory_from_ecs_id)(uint32_t ecs_id) = nullptr;
++    void* (VISE_GAME_ABI* ped_from_handle)(const uint64_t* handle_16b) = nullptr;
+     void* const* inventory_manager = nullptr;
+-    void* (*inventory_by_id)(void* manager, uint32_t inv_id) = nullptr;
+-    void* (*create_inv_item)(void* dst_inv, uint32_t item_hash, const void* parent_guid_16b,
++    void* (VISE_GAME_ABI* inventory_by_id)(void* manager, uint32_t inv_id) = nullptr;
++    void* (VISE_GAME_ABI* create_inv_item)(void* dst_inv, uint32_t item_hash, const void* parent_guid_16b,
+                              uint32_t slot_hash) = nullptr;
+-    void (*enqueue_add_item)(void* dst_inv, uint32_t* out_err, void* new_item, bool notify,
++    void (VISE_GAME_ABI* enqueue_add_item)(void* dst_inv, uint32_t* out_err, void* new_item, bool notify,
+                              uint32_t reason) = nullptr;
+-    void (*mirror_add)(uint32_t* out_err, void* src_inv, void* src_item, uint32_t reason) = nullptr;
++    void (VISE_GAME_ABI* mirror_add)(uint32_t* out_err, void* src_inv, void* src_item, uint32_t reason) = nullptr;
+     const uint32_t* no_transaction_id = nullptr;
+ };
+ 
+diff --git a/core/include/vise/frag_breaking.hpp b/core/include/vise/frag_breaking.hpp
+index d1a964d..e2db2f0 100644
+--- a/core/include/vise/frag_breaking.hpp
++++ b/core/include/vise/frag_breaking.hpp
+@@ -1,5 +1,7 @@
+ #pragma once
+ 
++#include <vise/game_abi.hpp>
++
+ // VISE::_SET_ENTITY_CAN_BREAK: lets an entity's breakable pieces break off, or
+ // not, for any entity the game keeps a fragment instance for: vehicles too.
+ //
+@@ -60,12 +62,12 @@ inline constexpr uint32_t frag_parts_max = 256u;
+ // (or fakes, in tests).
+ struct FragBreakingGame {
+     // Entity handle (16 bytes, by address) -> the entity, or null.
+-    void* (*resolve_entity)(const void* handle) = nullptr;
++    void* (VISE_GAME_ABI *resolve_entity)(const void* handle) = nullptr;
+     // Entity -> its fragment instance, or null.
+-    void* (*frag_instance)(void* entity) = nullptr;
++    void* (VISE_GAME_ABI *frag_instance)(void* entity) = nullptr;
+     // Fragment instance, disabled: the game's setters.
+-    void (*set_disable_breaking)(void* frag, bool disabled) = nullptr;
+-    void (*set_disable_frag_damage)(void* frag, bool disabled) = nullptr;
++    void (VISE_GAME_ABI *set_disable_breaking)(void* frag, bool disabled) = nullptr;
++    void (VISE_GAME_ABI *set_disable_frag_damage)(void* frag, bool disabled) = nullptr;
+ };
+ 
+ // Null when the game's code at the functions used is what 1.0.2.1 has there
+diff --git a/core/include/vise/game_abi.hpp b/core/include/vise/game_abi.hpp
+new file mode 100644
+index 0000000..418b906
+--- /dev/null
++++ b/core/include/vise/game_abi.hpp
+@@ -0,0 +1,9 @@
++#pragma once
++
++// Functions of the game's own code (the game calls them, or VISE calls the game's): the Windows x64
++// convention, which a Linux build has to ask for.
++#if defined(__x86_64__) && !defined(_WIN32)
++#  define VISE_GAME_ABI __attribute__((ms_abi))
++#else
++#  define VISE_GAME_ABI
++#endif
+diff --git a/core/include/vise/game_ui_runtime.hpp b/core/include/vise/game_ui_runtime.hpp
+index 56eca30..36cdc90 100644
+--- a/core/include/vise/game_ui_runtime.hpp
++++ b/core/include/vise/game_ui_runtime.hpp
+@@ -20,13 +20,7 @@
+ #include <thread>
+ #include <vector>
+ 
+-// Functions of the game's own code (the game calls them, or VISE calls the game's): the Windows x64
+-// convention, which a Linux build has to ask for.
+-#if defined(__x86_64__) && !defined(_WIN32)
+-#  define VISE_GAME_ABI __attribute__((ms_abi))
+-#else
+-#  define VISE_GAME_ABI
+-#endif
++#include <vise/game_abi.hpp>
+ 
+ namespace vise::core {
+ 
+diff --git a/core/include/vise/hud_hint.hpp b/core/include/vise/hud_hint.hpp
+index 260b7af..8a69aaf 100644
+--- a/core/include/vise/hud_hint.hpp
++++ b/core/include/vise/hud_hint.hpp
+@@ -19,6 +19,7 @@
+ // Returns the game's message id, or 0 when the game turned the message down.
+ // The id can be passed to HUD::_CLEAR_MESSAGE_REQUEST(7, id).
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -48,14 +49,14 @@ inline constexpr float hud_hint_until_cleared_seconds = 5000.0f;
+ // the running game (or fakes, in tests).
+ struct HudHintGame {
+     void* native_lock = nullptr;
+-    void (*lock)(void* lock) = nullptr;
+-    void (*unlock)(void* lock) = nullptr;
+-    void* (*message_manager)() = nullptr;
+-    void* (*allocate)(uint64_t size) = nullptr;
+-    void* (*base_init)(void* message, uint32_t type, void* source_ref, void* source) = nullptr;
+-    void* (*part_init)(void* part) = nullptr;
+-    void (*set_string)(void* field, const char* text) = nullptr;
+-    uint32_t (*post)(void* manager, uint32_t type, void* message) = nullptr;
++    void (VISE_GAME_ABI* lock)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* unlock)(void* lock) = nullptr;
++    void* (VISE_GAME_ABI* message_manager)() = nullptr;
++    void* (VISE_GAME_ABI* allocate)(uint64_t size) = nullptr;
++    void* (VISE_GAME_ABI* base_init)(void* message, uint32_t type, void* source_ref, void* source) = nullptr;
++    void* (VISE_GAME_ABI* part_init)(void* part) = nullptr;
++    void (VISE_GAME_ABI* set_string)(void* field, const char* text) = nullptr;
++    uint32_t (VISE_GAME_ABI* post)(void* manager, uint32_t type, void* message) = nullptr;
+     const void* vtable = nullptr;
+     const void* vtable2 = nullptr;
+ };
+diff --git a/core/include/vise/interaction_text.hpp b/core/include/vise/interaction_text.hpp
+index 2e3c859..f91afe9 100644
+--- a/core/include/vise/interaction_text.hpp
++++ b/core/include/vise/interaction_text.hpp
+@@ -22,6 +22,7 @@
+ // scripts/lib/prompt_helpers.luau wraps the whole recipe (make a prompt at a
+ // position or on an entity, set its words, read presses, remove it).
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -42,11 +43,11 @@ inline constexpr std::size_t interaction_text_max = 255u; // bytes, without the
+ // running game (or fakes, in tests).
+ struct InteractionTextGame {
+     void* native_lock = nullptr;
+-    void (*lock)(void* lock) = nullptr;
+-    void (*unlock)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* lock)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* unlock)(void* lock) = nullptr;
+     // (interaction id, text): copies the text into a command queued on the
+     // interaction; does nothing for an id that is not a live interaction.
+-    void (*set_text)(int32_t id, const char* text) = nullptr;
++    void (VISE_GAME_ABI* set_text)(int32_t id, const char* text) = nullptr;
+ };
+ 
+ // Fills `out` from a successful locate_code() run of
+diff --git a/core/include/vise/item_give.hpp b/core/include/vise/item_give.hpp
+index 47c22bb..87813f3 100644
+--- a/core/include/vise/item_give.hpp
++++ b/core/include/vise/item_give.hpp
+@@ -29,6 +29,7 @@
+ // do either itself, so this native does both, as VISE::_CREATE_OBJECT does for
+ // objects.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -63,7 +64,7 @@ struct ItemGiveNative {
+     // Pins the async task object the give returns into `holder`, so the
+     // collector keeps it alive until the give finishes. Requires a matching
+     // collector, completion check and release callback.
+-    void (*pin_task)(void* holder, void* task) = nullptr;
++    void (VISE_GAME_ABI* pin_task)(void* holder, void* task) = nullptr;
+     // Owned and serviced on the script thread. A collector can move a task,
+     // so only its handle and owning table survive across ticks.
+     struct Holder {
+@@ -73,7 +74,7 @@ struct ItemGiveNative {
+     std::array<Holder, 32> holders{};
+     uintptr_t (*collector)() noexcept = nullptr;
+     bool (*finished)(uintptr_t collector, uint32_t handle) noexcept = nullptr;
+-    void (*unpin_task)(void*, void*) = nullptr;
++    void (VISE_GAME_ABI* unpin_task)(void*, void*) = nullptr;
+     std::atomic<bool> stopping{false};
+     std::atomic<std::size_t> pending{0u};
+     // Told about a fault in one call ("pin_task", "unpin_task"). Optional.
+diff --git a/core/include/vise/model_outfits.hpp b/core/include/vise/model_outfits.hpp
+index 545037e..695fd11 100644
+--- a/core/include/vise/model_outfits.hpp
++++ b/core/include/vise/model_outfits.hpp
+@@ -27,6 +27,7 @@
+ //   Every request that was not refused must be released: until then the
+ //   game keeps that outfit's clothes in memory.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -62,15 +63,15 @@ inline constexpr std::size_t model_outfit_request_size = 12u;
+ struct ModelOutfitsGame {
+     // (model) -> the model's list of outfits, or null for a model the game
+     // does not know.
+-    const void* (*outfits)(uint64_t model) = nullptr;
++    const void* (VISE_GAME_ABI* outfits)(uint64_t model) = nullptr;
+     // (out, model, outfit) -> out: writes the 12-byte id of one of the
+     // model's outfits.
+-    void* (*outfit_id)(void* out, uint64_t model, uint32_t outfit) = nullptr;
++    void* (VISE_GAME_ABI* outfit_id)(void* out, uint64_t model, uint32_t outfit) = nullptr;
+     // (out, id, owner, context, two callback delegates): asks for the outfit
+     // `id` names and writes the request to `out`: the id itself when the game
+     // took it, the game's empty request when it did not. `context` is 16
+     // bytes and each delegate 32 bytes; all zero means none.
+-    void (*request)(void* out, const void* id, uint8_t owner, const void* context,
++    void (VISE_GAME_ABI* request)(void* out, const void* id, uint8_t owner, const void* context,
+                     const void* on_loaded, const void* on_failed) = nullptr;
+ };
+ 
+diff --git a/core/include/vise/object_spawn.hpp b/core/include/vise/object_spawn.hpp
+index 6affdc0..f5f68be 100644
+--- a/core/include/vise/object_spawn.hpp
++++ b/core/include/vise/object_spawn.hpp
+@@ -20,6 +20,7 @@
+ // The model is requested from streaming first; a model that is still loading
+ // may arrive later, so callers can retry or poll near the coordinates.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -67,7 +68,7 @@ struct ObjectSpawnNative {
+     // Pins the async task object returned by the create call into `holder`, so
+     // the collector keeps it alive until the spawn finishes. Optional: tests
+     // leave it null and skip pinning.
+-    void (*pin_task)(void* holder, void* task) = nullptr;
++    void (VISE_GAME_ABI* pin_task)(void* holder, void* task) = nullptr;
+     // Owned and serviced on the script thread. A collector can move a task,
+     // so only its handle and owning table survive across ticks.
+     struct Holder {
+@@ -77,7 +78,7 @@ struct ObjectSpawnNative {
+     std::array<Holder, 32> holders{};
+     uintptr_t (*collector)() noexcept = nullptr;
+     bool (*finished)(uintptr_t collector, uint32_t handle) noexcept = nullptr;
+-    void (*unpin_task)(void*, void*) = nullptr;
++    void (VISE_GAME_ABI* unpin_task)(void*, void*) = nullptr;
+     std::atomic<bool> stopping{false};
+     std::atomic<std::size_t> pending{0u};
+     // Told about a fault in one call ("request_model", "create_object",
+diff --git a/core/include/vise/objective_text.hpp b/core/include/vise/objective_text.hpp
+index bdfdbc0..12edb36 100644
+--- a/core/include/vise/objective_text.hpp
++++ b/core/include/vise/objective_text.hpp
+@@ -1,5 +1,6 @@
+ #pragma once
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -27,12 +28,12 @@ inline constexpr std::size_t objective_slot_size = 0x200u;
+ 
+ struct ObjectiveTextGame {
+     void* native_lock = nullptr;
+-    void (*lock)(void* lock) = nullptr;
+-    void (*unlock)(void* lock) = nullptr;
+-    void* (*manager)() = nullptr;
+-    void (*set_text)(void* manager, const char* text) = nullptr;
+-    void (*print)(void* manager, int32_t ms) = nullptr;
+-    void (*clear)(void* manager) = nullptr;
++    void (VISE_GAME_ABI* lock)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* unlock)(void* lock) = nullptr;
++    void* (VISE_GAME_ABI* manager)() = nullptr;
++    void (VISE_GAME_ABI* set_text)(void* manager, const char* text) = nullptr;
++    void (VISE_GAME_ABI* print)(void* manager, int32_t ms) = nullptr;
++    void (VISE_GAME_ABI* clear)(void* manager) = nullptr;
+ };
+ 
+ bool objective_text_from_located(const LocatorResult& located, ObjectiveTextHook& out);
+diff --git a/core/include/vise/outfit_collections.hpp b/core/include/vise/outfit_collections.hpp
+index cfc2eb5..4b2b11d 100644
+--- a/core/include/vise/outfit_collections.hpp
++++ b/core/include/vise/outfit_collections.hpp
+@@ -23,6 +23,7 @@
+ //   and MISC::_RELEASE_OUTFIT_COLLECTION once the ped is dressed: releasing
+ //   the collection drops its request.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -44,7 +45,7 @@ inline constexpr uint8_t outfit_collection_load_owner = 6u;
+ // a fake, in tests): (collection, owner, on loaded, on failed) -> taken. The
+ // two callbacks are 32-byte delegates the game copies; all zero means none.
+ struct OutfitCollectionsGame {
+-    bool (*request)(uint32_t collection, uint8_t owner, const void* on_loaded,
++    bool (VISE_GAME_ABI* request)(uint32_t collection, uint8_t owner, const void* on_loaded,
+                     const void* on_failed) = nullptr;
+ };
+ 
+diff --git a/core/include/vise/outfit_items.hpp b/core/include/vise/outfit_items.hpp
+index 2d64ed4..6b7866f 100644
+--- a/core/include/vise/outfit_items.hpp
++++ b/core/include/vise/outfit_items.hpp
+@@ -16,6 +16,7 @@
+ //   nil (a zero u64) past the last item, for a negative index and for a handle
+ //   that is not a live collection. Read from index 0 up until nil.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -45,10 +46,10 @@ inline constexpr uint32_t outfit_record_items_max = 1024u;
+ struct OutfitItemsGame {
+     // The lock the game holds while it reads or changes a collection record.
+     void* lock = nullptr;
+-    void (*enter)(void* lock) = nullptr;
+-    void (*leave)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* enter)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* leave)(void* lock) = nullptr;
+     // The record of a collection handle, or null when the handle is not live.
+-    const void* (*record)(uint32_t collection) = nullptr;
++    const void* (VISE_GAME_ABI* record)(uint32_t collection) = nullptr;
+ };
+ 
+ // Fills `out` from a successful locate_code() run of hooks.outfit_items.locate:
+diff --git a/core/include/vise/ped_spawn.hpp b/core/include/vise/ped_spawn.hpp
+index ddac4d2..e7718db 100644
+--- a/core/include/vise/ped_spawn.hpp
++++ b/core/include/vise/ped_spawn.hpp
+@@ -24,6 +24,7 @@
+ // first; a model that is still loading simply arrives later, so callers may
+ // retry.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -76,7 +77,7 @@ struct PedSpawnNative {
+     // menu does the same; an unpinned task is collected while the async spawn
+     // still uses it and the next heap scan crashes. Optional: tests leave it
+     // null and skip pinning.
+-    void (*pin_task)(void* holder, void* task) = nullptr;
++    void (VISE_GAME_ABI* pin_task)(void* holder, void* task) = nullptr;
+     // Owned and serviced on the script thread. A collector can move a task,
+     // so only its handle and owning table survive across ticks.
+     struct Holder {
+@@ -86,7 +87,7 @@ struct PedSpawnNative {
+     std::array<Holder, 32> holders{};
+     uintptr_t (*collector)() noexcept = nullptr;
+     bool (*finished)(uintptr_t collector, uint32_t handle) noexcept = nullptr;
+-    void (*unpin_task)(void*, void*) = nullptr;
++    void (VISE_GAME_ABI* unpin_task)(void*, void*) = nullptr;
+     std::atomic<bool> stopping{false};
+     std::atomic<std::size_t> pending{0u};
+     // Told about a fault in one call ("request_model", "create_ped", "pin_task").
+diff --git a/core/include/vise/story_flow.hpp b/core/include/vise/story_flow.hpp
+index 238643d..1433a9f 100644
+--- a/core/include/vise/story_flow.hpp
++++ b/core/include/vise/story_flow.hpp
+@@ -70,7 +70,7 @@ private:
+     Clock::time_point next_poll_{};
+     Clock::time_point cooldown_until_{};
+     uintptr_t controller_ = 0;
+-#if defined(_WIN32)
++#if defined(_WIN32) || (defined(__linux__) && defined(__x86_64__))
+     uint64_t jump_task_ = 0;
+     uintptr_t jump_initial_context_ = 0;
+     uint32_t jump_initial_active_count_ = 0;
+diff --git a/core/include/vise/subtitle.hpp b/core/include/vise/subtitle.hpp
+index 878eefd..5dba90b 100644
+--- a/core/include/vise/subtitle.hpp
++++ b/core/include/vise/subtitle.hpp
+@@ -17,6 +17,7 @@
+ // Unknown or stale non-zero handles return false and are not passed to
+ // RemoveSubtitle.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -73,10 +74,10 @@ inline constexpr std::array<uint8_t, 16u> subtitle_add_speaker_prologue = {
+ };
+ 
+ struct SubtitleGame {
+-    void* (*get_data)() = nullptr;
+-    uint32_t (*add)(void* subtitle_data, uint32_t duration_ms, const char* utf8_text) = nullptr;
+-    void (*remove)(void* subtitle_data, uint32_t* handle_ptr) = nullptr;
+-    uint32_t (*add_speaker)(void* subtitle_data, uint32_t duration_ms, const char* utf8_text,
++    void* (VISE_GAME_ABI* get_data)() = nullptr;
++    uint32_t (VISE_GAME_ABI* add)(void* subtitle_data, uint32_t duration_ms, const char* utf8_text) = nullptr;
++    void (VISE_GAME_ABI* remove)(void* subtitle_data, uint32_t* handle_ptr) = nullptr;
++    uint32_t (VISE_GAME_ABI* add_speaker)(void* subtitle_data, uint32_t duration_ms, const char* utf8_text,
+                             uint32_t speaker_hash, uint32_t speaker_color) = nullptr;
+ };
+ 
+diff --git a/core/include/vise/text_labels.hpp b/core/include/vise/text_labels.hpp
+index a3a29c5..cf88b09 100644
+--- a/core/include/vise/text_labels.hpp
++++ b/core/include/vise/text_labels.hpp
+@@ -38,6 +38,7 @@
+ // Words stay until a script clears them or the game exits, whichever script
+ // set them: a script clears its own.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/core_config.hpp>
+ #include <vise/fault_guard.hpp>
+@@ -82,11 +83,11 @@ static_assert(sizeof(TextEntry) == 16u);
+ // running game (or fakes, in tests).
+ struct TextLabelsGame {
+     void* text_lock = nullptr;
+-    void (*lock)(void* lock) = nullptr;
+-    void (*unlock)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* lock)(void* lock) = nullptr;
++    void (VISE_GAME_ABI* unlock)(void* lock) = nullptr;
+     // (selector, label hash, the label is a hash, nullptr): the label's entry
+     // in the table the selector names, or null. Called with the lock held.
+-    TextEntry* (*find_entry)(uint64_t* selector, uint32_t label, bool is_hash,
++    TextEntry* (VISE_GAME_ABI* find_entry)(uint64_t* selector, uint32_t label, bool is_hash,
+                              void* unused) = nullptr;
+     // vtable slot 1 of a plain text entry; other entry types are left alone.
+     const void* get_words = nullptr;
+diff --git a/core/include/vise/text_messages.hpp b/core/include/vise/text_messages.hpp
+index c10843f..fa82cef 100644
+--- a/core/include/vise/text_messages.hpp
++++ b/core/include/vise/text_messages.hpp
+@@ -73,6 +73,7 @@
+ // The message's words are a text label, so VISE::_SET_TEXT_LABEL can give it
+ // a mod's own words first.
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -287,18 +288,18 @@ struct TextMessagesGame {
+     void* const* heaps = nullptr;
+     // Makes `heap` the calling thread's current heap; what was current goes
+     // into `scope` (8 bytes) for leave_heap.
+-    void* (*enter_heap)(void* scope, int32_t heap) = nullptr;
+-    void (*leave_heap)(void* scope) = nullptr;
++    void* (VISE_GAME_ABI* enter_heap)(void* scope, int32_t heap) = nullptr;
++    void (VISE_GAME_ABI* leave_heap)(void* scope) = nullptr;
+     // A new array in the current heap; capacity 0 means "as long as length".
+-    void* (*new_array)(uint32_t length, uint32_t capacity, void* element_class) = nullptr;
++    void* (VISE_GAME_ABI* new_array)(uint32_t length, uint32_t capacity, void* element_class) = nullptr;
+     // A new object of `object_class` in the current heap, put in `*out` (with
+     // the write barrier when `out` is in the heap).
+-    void (*new_object)(void* out, void* object_class) = nullptr;
++    void (VISE_GAME_ABI* new_object)(void* out, void* object_class) = nullptr;
+     // Take and give back the current heap's lock for the calling thread. The
+     // collector waits for it, so nothing in that heap moves while it is held
+     // (but for the collection new_array may run itself).
+-    void (*lock_heap)() = nullptr;
+-    void (*unlock_heap)() = nullptr;
++    void (VISE_GAME_ABI* lock_heap)() = nullptr;
++    void (VISE_GAME_ABI* unlock_heap)() = nullptr;
+ };
+ 
+ // Fills `out` from a successful locate_code() run of
+diff --git a/core/include/vise/vehicle_create.hpp b/core/include/vise/vehicle_create.hpp
+index a0f4056..8d4c872 100644
+--- a/core/include/vise/vehicle_create.hpp
++++ b/core/include/vise/vehicle_create.hpp
+@@ -19,6 +19,7 @@
+ //   appears on a later tick, and the native gives no handle: find it near the
+ //   position by its model (ENTITY::GET_ENTITY_MODEL).
+ 
++#include <vise/game_abi.hpp>
+ #include <vise.h>
+ #include <vise/fault_guard.hpp>
+ #include <vise/native_registry.hpp>
+@@ -95,7 +96,7 @@ static_assert(offsetof(VehicleCreateRequest, source_index) == 0xB4);
+ // game took has status vehicle_create_status_taken and an id other than
+ // vehicle_create_no_request.
+ struct VehicleCreateGame {
+-    uint32_t (*submit)(VehicleCreateRequest* request, const void* callbacks,
++    uint32_t (VISE_GAME_ABI* submit)(VehicleCreateRequest* request, const void* callbacks,
+                        int32_t* status) = nullptr;
+ };
+ 
+diff --git a/core/src/cash.cpp b/core/src/cash.cpp
+index e47ba6b..eb806b3 100644
+--- a/core/src/cash.cpp
++++ b/core/src/cash.cpp
+@@ -15,6 +15,13 @@
+ #    define NOMINMAX
+ #  endif
+ #  include <windows.h>
++#  define VISE_CASH_LIVE 1
++#elif defined(__linux__) && defined(__x86_64__)
++#  include "win32_shim_linux.hpp"
++using namespace vise::core::win32_shim;
++#  define VISE_CASH_LIVE 1
++#else
++#  define VISE_CASH_LIVE 0
+ #endif
+ 
+ namespace vise::core {
+@@ -137,7 +144,7 @@ static_assert(offsetof(FindContext, destroy) == 0x60);
+ static_assert(sizeof(FindContext) == 0x70);
+ 
+ struct StackCollector {
+-    void* (*item_lookup)(const void*, uint16_t, uint32_t, uint32_t) = nullptr;
++    void* (VISE_GAME_ABI* item_lookup)(const void*, uint16_t, uint32_t, uint32_t) = nullptr;
+     InventoryItem* items[max_cash_stacks]{};
+     uint32_t count = 0u;
+ };
+@@ -155,7 +162,7 @@ static_assert(offsetof(CollectContext, copy) == 0x58);
+ static_assert(offsetof(CollectContext, destroy) == 0x60);
+ static_assert(sizeof(CollectContext) == 0x70);
+ 
+-uint32_t collect_cash_callback(void* payload, const void* element, uint32_t variant) noexcept
++uint32_t VISE_GAME_ABI collect_cash_callback(void* payload, const void* element, uint32_t variant) noexcept
+ {
+     if (!payload || !element)
+         return 1u;
+@@ -308,7 +315,7 @@ void find_thunk(void* user)
+             void* const* vtable = nullptr;
+             std::memcpy(&vtable, inventory, sizeof(vtable));
+             if (vtable && vtable[1]) {
+-                using GetInvIdFn = uint32_t (*)(void*);
++                using GetInvIdFn = uint32_t (VISE_GAME_ABI*)(void*);
+                 const uint32_t inv_id = reinterpret_cast<GetInvIdFn>(vtable[1])(inventory);
+                 void* const mgr_inv = call.game->inventory_by_id(mgr, inv_id);
+                 if (mgr_inv && mgr_inv != inventory) {
+@@ -454,7 +461,7 @@ bool money_totals(const CashGame& game, int64_t& wallet, int64_t& bank) noexcept
+     return true;
+ }
+ 
+-#ifdef _WIN32
++#if VISE_CASH_LIVE
+ bool readable(const void* address, std::size_t size, uintptr_t* region_end) noexcept
+ {
+     MEMORY_BASIC_INFORMATION info{};
+@@ -469,7 +476,7 @@ bool readable(const void* address, std::size_t size, uintptr_t* region_end) noex
+            (info.Protect & PAGE_GUARD) == 0 && reinterpret_cast<uintptr_t>(address) + size <= end;
+ }
+ #else
+-// Off Windows (the test host) the script memory is one readable range.
++// Elsewhere (a test host) the script memory is one readable range.
+ bool readable(const void*, std::size_t, uintptr_t* region_end) noexcept
+ {
+     if (region_end)
+@@ -671,12 +678,12 @@ const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
+     if (!call.matches)
+         return "the inventory code's bytes differ from 1.0.2.1";
+     out = {};
+-    out.local_inventory = reinterpret_cast<void* (*)()>(image_base + local_inventory_rva);
+-    out.item_definition = reinterpret_cast<const void* (*)(uint32_t)>(image_base + item_definition_rva);
+-    out.for_each = reinterpret_cast<void (*)(void*, const void*, void*)>(image_base + for_each_rva);
++    out.local_inventory = reinterpret_cast<void* (VISE_GAME_ABI*)()>(image_base + local_inventory_rva);
++    out.item_definition = reinterpret_cast<const void* (VISE_GAME_ABI*)(uint32_t)>(image_base + item_definition_rva);
++    out.for_each = reinterpret_cast<void (VISE_GAME_ABI*)(void*, const void*, void*)>(image_base + for_each_rva);
+     out.find_first = reinterpret_cast<void*>(image_base + find_first_rva);
+     out.quantity_sum =
+-        reinterpret_cast<int64_t (*)(void*, uint32_t, uint32_t)>(image_base + quantity_sum_rva);
++        reinterpret_cast<int64_t (VISE_GAME_ABI*)(void*, uint32_t, uint32_t)>(image_base + quantity_sum_rva);
+     out.script_memory = reinterpret_cast<const uintptr_t*>(
+         image_base + script_memory_check_rva + 7u + static_cast<int64_t>(call.script_memory_disp));
+     out.script_memory_size = script_memory_size;
+@@ -685,32 +692,32 @@ const char* resolve_cash(uintptr_t image_base, CashGame& out) noexcept
+         out.callback_destroy = reinterpret_cast<void*>(image_base + callback_destroy_rva);
+     }
+     if (call.has_item_lookup) {
+-        out.item_lookup = reinterpret_cast<void* (*)(const void*, uint16_t, uint32_t, uint32_t)>(
++        out.item_lookup = reinterpret_cast<void* (VISE_GAME_ABI*)(const void*, uint16_t, uint32_t, uint32_t)>(
+             image_base + item_lookup_rva);
+     }
+     if (call.has_inventory_ready) {
+         out.inventory_ready =
+-            reinterpret_cast<uint32_t (*)(uint32_t, uint64_t)>(image_base + inventory_ready_rva);
++            reinterpret_cast<uint32_t (VISE_GAME_ABI*)(uint32_t, uint64_t)>(image_base + inventory_ready_rva);
+     }
+     if (call.has_inventory_by_id) {
+         out.inventory_manager =
+             reinterpret_cast<void* const*>(image_base + inventory_manager_rva);
+         out.inventory_by_id =
+-            reinterpret_cast<void* (*)(void*, uint32_t)>(image_base + inventory_by_id_rva);
++            reinterpret_cast<void* (VISE_GAME_ABI*)(void*, uint32_t)>(image_base + inventory_by_id_rva);
+     }
+     if (call.has_pay_credit) {
+-        out.pay_credit = reinterpret_cast<void (*)(uint64_t, uint32_t*, uint32_t, int64_t, uint32_t,
++        out.pay_credit = reinterpret_cast<void (VISE_GAME_ABI*)(uint64_t, uint32_t*, uint32_t, int64_t, uint32_t,
+                                                    const uint8_t*)>(image_base + pay_credit_rva);
+         out.no_transaction_id = reinterpret_cast<const uint32_t*>(image_base + no_transaction_id_rva);
+     }
+     if (call.has_bank_total)
+-        out.get_bank_total = reinterpret_cast<int64_t (*)()>(image_base + bank_total_rva);
++        out.get_bank_total = reinterpret_cast<int64_t (VISE_GAME_ABI*)()>(image_base + bank_total_rva);
+     if (call.has_hud_notify) {
+-        out.get_stash_total = reinterpret_cast<int64_t (*)()>(image_base + stash_total_rva);
+-        out.get_cash_total = reinterpret_cast<int64_t (*)()>(image_base + cash_total_rva);
+-        out.get_all_total = reinterpret_cast<int64_t (*)()>(image_base + all_total_rva);
++        out.get_stash_total = reinterpret_cast<int64_t (VISE_GAME_ABI*)()>(image_base + stash_total_rva);
++        out.get_cash_total = reinterpret_cast<int64_t (VISE_GAME_ABI*)()>(image_base + cash_total_rva);
++        out.get_all_total = reinterpret_cast<int64_t (VISE_GAME_ABI*)()>(image_base + all_total_rva);
+         out.hud_wallet_updated =
+-            reinterpret_cast<void (*)(int64_t, int64_t, int64_t, int64_t)>(
++            reinterpret_cast<void (VISE_GAME_ABI*)(int64_t, int64_t, int64_t, int64_t)>(
+                 image_base + hud_wallet_updated_rva);
+     }
+     return nullptr;
+diff --git a/core/src/clothing_inventory.cpp b/core/src/clothing_inventory.cpp
+index 8cdbd80..d2bafee 100644
+--- a/core/src/clothing_inventory.cpp
++++ b/core/src/clothing_inventory.cpp
+@@ -424,26 +424,26 @@ const char* resolve_clothing_inventory_with_offsets(uintptr_t image_base, uint32
+                                    : "wardrobe inventory bytes differ from 1.0.2.1";
+ 
+     out = {};
+-    out.local_inventory = reinterpret_cast<void* (*)()>(image_base + offsets.local_inventory);
+-    out.create_inv_item = reinterpret_cast<void* (*)(void*, uint32_t, const void*, uint32_t)>(
++    out.local_inventory = reinterpret_cast<void* (VISE_GAME_ABI*)()>(image_base + offsets.local_inventory);
++    out.create_inv_item = reinterpret_cast<void* (VISE_GAME_ABI*)(void*, uint32_t, const void*, uint32_t)>(
+         image_base + offsets.create_inv_item);
+-    out.enqueue_add_item = reinterpret_cast<void (*)(void*, uint32_t*, void*, bool, uint32_t)>(
++    out.enqueue_add_item = reinterpret_cast<void (VISE_GAME_ABI*)(void*, uint32_t*, void*, bool, uint32_t)>(
+         image_base + offsets.enqueue_add_item);
+-    out.mirror_add = reinterpret_cast<void (*)(uint32_t*, void*, void*, uint32_t)>(
++    out.mirror_add = reinterpret_cast<void (VISE_GAME_ABI*)(uint32_t*, void*, void*, uint32_t)>(
+         image_base + offsets.mirror_add);
+     if (call.has_ecs_lookup) {
+         out.inventory_from_ecs_id =
+-            reinterpret_cast<void* (*)(uint32_t)>(image_base + offsets.inventory_from_ecs_id);
++            reinterpret_cast<void* (VISE_GAME_ABI*)(uint32_t)>(image_base + offsets.inventory_from_ecs_id);
+     }
+     if (call.has_ped_lookup) {
+         out.ped_from_handle =
+-            reinterpret_cast<void* (*)(const uint64_t*)>(image_base + offsets.ped_from_handle);
++            reinterpret_cast<void* (VISE_GAME_ABI*)(const uint64_t*)>(image_base + offsets.ped_from_handle);
+     }
+     if (call.has_inv_by_id) {
+         out.inventory_manager =
+             reinterpret_cast<void* const*>(image_base + offsets.inventory_manager);
+         out.inventory_by_id =
+-            reinterpret_cast<void* (*)(void*, uint32_t)>(image_base + offsets.inventory_by_id);
++            reinterpret_cast<void* (VISE_GAME_ABI*)(void*, uint32_t)>(image_base + offsets.inventory_by_id);
+     }
+     if (call.has_no_tx_id) {
+         out.no_transaction_id =
+diff --git a/core/src/core_dll.cpp b/core/src/core_dll.cpp
+index 9a41a53..4fe583f 100644
+--- a/core/src/core_dll.cpp
++++ b/core/src/core_dll.cpp
+@@ -62,15 +62,40 @@
+ 
+ #include <vise/plugin_worker.hpp>
+ 
+-#ifndef WIN32_LEAN_AND_MEAN
+-#  define WIN32_LEAN_AND_MEAN
+-#endif
+-#ifndef NOMINMAX
+-#  define NOMINMAX
++#ifdef _WIN32
++#  ifndef WIN32_LEAN_AND_MEAN
++#    define WIN32_LEAN_AND_MEAN
++#  endif
++#  ifndef NOMINMAX
++#    define NOMINMAX
++#  endif
++#  include <windows.h>
++#  if defined(_MSC_VER)
++#    include <intrin.h>
++#  endif
++#  define VISE_CORE_LINUX 0
++#else
++// The Linux core: this file built for a Windows title run natively (nativ64). The few Windows
++// calls come from win32_shim_linux; the DX12 overlay, DevBridge and ViceHook's Windows DLLs
++// are not part of it, and the host draws the overlay (vise_core_overlay_frame).
++#  include "win32_shim_linux.hpp"
++#  include "proc_maps_parser.hpp"
++#  include <dlfcn.h>
++#  include <cmath>
++using namespace vise::core::win32_shim;
++using namespace vise::core::win32_shim::text;
++// The title's TEB is on GS, as on Windows; threads nativ64 did not make have none (0).
++#  define __readgsqword(offset) vise::core::win32_shim::readgsqword(offset)
++#  define VISE_CORE_LINUX 1
+ #endif
+-#include <windows.h>
+-#if defined(_MSC_VER)
+-#  include <intrin.h>
++#if VISE_CORE_LINUX
++#  define VISE_PLUGIN_EXTENSION u8".so"
++#  define VISE_LUAU_PLUGIN_FILE "libvise-luau.so"
++#  define VISE_MENU_PLUGIN_FILE "libvise-menu.so"
++#else
++#  define VISE_PLUGIN_EXTENSION u8".asi"
++#  define VISE_LUAU_PLUGIN_FILE "vise-luau.asi"
++#  define VISE_MENU_PLUGIN_FILE "vise-menu.asi"
+ #endif
+ 
+ #include <algorithm>
+@@ -107,7 +132,12 @@ static_assert(VISE_NATIVE_MAX_ARGS == 32u);
+ 
+ namespace {
+ 
++#if VISE_CORE_LINUX
++void core_module_anchor() noexcept {}
++HMODULE g_core_module = reinterpret_cast<HMODULE>(&core_module_anchor);
++#else
+ HMODULE g_core_module = nullptr;
++#endif
+ std::mutex g_image_hint_mutex;
+ const void* g_image_hint_base = nullptr;
+ uint64_t g_image_hint_size = 0;
+@@ -181,7 +211,7 @@ struct Gta6NativeCallCtx {
+     int32_t reserved;
+ };
+ 
+-using Gta6NativeHandlerFn = void (*)(Gta6NativeCallCtx*);
++using Gta6NativeHandlerFn = void (VISE_GAME_ABI*)(Gta6NativeCallCtx*);
+ 
+ vise::core::StorySaveHold g_story_save_hold;
+ std::atomic<uintptr_t> g_autosave_job_slot{0};
+@@ -201,12 +231,21 @@ uint64_t traced_hash(void* handler) noexcept
+     const auto it = hashes->find(handler);
+     return it == hashes->end() ? 0 : it->second;
+ }
+-using Gta6ScriptInterpFn = void (*)(void*);
++using Gta6ScriptInterpFn = void (VISE_GAME_ABI*)(void*);
+ 
+ std::mutex g_core_dispatch_mutex{};
+ std::mutex g_active_core_mutex{};
+ vise::offline::Core* g_active_core = nullptr;
+ std::atomic<bool> g_external_menu_open{false};
++#if VISE_CORE_LINUX
++// The overlay host on Linux (see overlay_frame): its draw table, given once; the core its calls
++// reach, set while plugins are loaded; and whether a plugin holds the keyboard.
++vise_luau_ui_bridge_v1 g_ui_bridge{};
++std::atomic<bool> g_ui_bridge_set{false};
++std::mutex g_overlay_mutex;
++std::atomic<vise::offline::Core*> g_overlay_core{nullptr};
++std::atomic<int> g_input_capture{0};
++#endif
+ #if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+ std::mutex g_active_overlay_mutex{};
+ vise::core::Dx12ImGuiOverlay* g_active_dx12_overlay = nullptr;
+@@ -349,7 +388,7 @@ void log_runtime_fault(std::string_view prefix,
+                        const void* target,
+                        const vise::core::FaultReport& report) noexcept;
+ 
+-void ped_spawn_intercept_detour(Gta6NativeCallCtx* ctx, PedSpawnInterceptHook* state)
++void VISE_GAME_ABI ped_spawn_intercept_detour(Gta6NativeCallCtx* ctx, PedSpawnInterceptHook* state)
+ {
+     const auto original = state ? reinterpret_cast<Gta6NativeHandlerFn>(
+                                       state->original.load(std::memory_order_acquire))
+@@ -417,11 +456,11 @@ void vehicle_intercept_eval_thunk(void* raw)
+     }
+ }
+ 
+-uint32_t vehicle_spawn_intercept_detour(vise::core::VehicleCreateRequest* req,
++uint32_t VISE_GAME_ABI vehicle_spawn_intercept_detour(vise::core::VehicleCreateRequest* req,
+                                         const void* callbacks,
+                                         int32_t* status)
+ {
+-    using SubmitFn = uint32_t (*)(vise::core::VehicleCreateRequest*, const void*, int32_t*);
++    using SubmitFn = uint32_t (VISE_GAME_ABI*)(vise::core::VehicleCreateRequest*, const void*, int32_t*);
+     auto* const state = g_vehicle_spawn_hook.load(std::memory_order_acquire);
+     const auto original = state ? reinterpret_cast<SubmitFn>(
+                                       state->original.load(std::memory_order_acquire))
+@@ -449,7 +488,7 @@ uint32_t vehicle_spawn_intercept_detour(vise::core::VehicleCreateRequest* req,
+     return original(req, callbacks, status);
+ }
+ 
+-using Gta6ScriptContainerFn = void* (*)();
++using Gta6ScriptContainerFn = void* (VISE_GAME_ABI*)();
+ 
+ struct ScriptContextProbeCall {
+     Gta6ScriptContainerFn fn = nullptr;
+@@ -542,7 +581,7 @@ std::size_t readable_run_from(uint64_t address, std::size_t max) noexcept;
+ void read_title_tls_thunk(void* user)
+ {
+     auto& ctx = *static_cast<ReadTitleTlsContext*>(user);
+-#if defined(_WIN64) && defined(_MSC_VER)
++#if (defined(_WIN64) && defined(_MSC_VER)) || VISE_CORE_LINUX
+     const auto* tls_array = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58u));
+     if (!tls_array)
+         return;
+@@ -587,7 +626,7 @@ struct ScriptHandlerProbe {
+ void script_handler_probe_thunk(void* user)
+ {
+     auto& probe = *static_cast<ScriptHandlerProbe*>(user);
+-#if defined(_WIN64) && defined(_MSC_VER)
++#if (defined(_WIN64) && defined(_MSC_VER)) || VISE_CORE_LINUX
+     const auto* tls_array = reinterpret_cast<const uintptr_t*>(__readgsqword(0x58u));
+     if (!tls_array)
+         return;
+@@ -1575,7 +1614,7 @@ uintptr_t read_tls_block(int32_t slot) noexcept
+ {
+     if (slot < 0 || slot >= 128)
+         return 0u;
+-#if defined(_MSC_VER) && defined(_M_X64)
++#if (defined(_MSC_VER) && defined(_M_X64)) || VISE_CORE_LINUX
+     const uintptr_t tls_array = static_cast<uintptr_t>(__readgsqword(0x58u));
+     if (tls_array < 0x10000u)
+         return 0u;
+@@ -1617,7 +1656,7 @@ uintptr_t program_via_tls_slot(int32_t slot) noexcept
+     if (!is_exec_in_image_bounds(get_program, image_base, image_size) ||
+         !has_readable_script_frame_stack(ctx))
+         return 0u;
+-    return reinterpret_cast<uintptr_t (*)(uintptr_t)>(get_program)(ctx);
++    return reinterpret_cast<uintptr_t (VISE_GAME_ABI*)(uintptr_t)>(get_program)(ctx);
+ }
+ 
+ struct TaskTokenCache {
+@@ -1939,8 +1978,8 @@ std::string offer_ped_spawn(const vise::core::LocatorResult& located,
+     state.game.request_model = reinterpret_cast<void*>(request_model);
+     state.collector = &ped_collector;
+     state.finished = &ped_task_finished;
+-    state.unpin_task = reinterpret_cast<void (*)(void*, void*)>(unpin_task);
+-    state.pin_task = reinterpret_cast<void (*)(void*, void*)>(pin_task);
++    state.unpin_task = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(unpin_task);
++    state.pin_task = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(pin_task);
+     state.natives = &registry;
+     state.find_ped_task_token = &find_ped_task_token_impl;
+     state.thread_ready = &has_valid_title_thread_tls;
+@@ -1991,8 +2030,8 @@ std::string offer_object_spawn(const vise::core::LocatorResult& located,
+     state.game.request_model = reinterpret_cast<void*>(request_model);
+     state.collector = &ped_collector;
+     state.finished = &ped_task_finished;
+-    state.unpin_task = reinterpret_cast<void (*)(void*, void*)>(unpin_task);
+-    state.pin_task = reinterpret_cast<void (*)(void*, void*)>(pin_task);
++    state.unpin_task = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(unpin_task);
++    state.pin_task = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(pin_task);
+     state.natives = &registry;
+     state.find_object_task_token = &find_object_task_token_impl;
+     state.thread_ready = &has_valid_title_thread_tls;
+@@ -2031,8 +2070,8 @@ std::string offer_item_give(const vise::core::LocatorResult& located,
+ 
+     state.collector = &ped_collector;
+     state.finished = &ped_task_finished;
+-    state.unpin_task = reinterpret_cast<void (*)(void*, void*)>(unpin_task);
+-    state.pin_task = reinterpret_cast<void (*)(void*, void*)>(pin_task);
++    state.unpin_task = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(unpin_task);
++    state.pin_task = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(pin_task);
+     state.natives = &registry;
+     state.find_vehicle_task_token = &find_vehicle_task_token_impl;
+     state.thread_ready = &has_valid_title_thread_tls;
+@@ -2354,9 +2393,9 @@ struct SpawnInterceptHooks {
+     }
+ };
+ 
+-using PoseFkFn = void (*)(void* state, float* frame, const vise::ChannelRecord* records);
+-using PedFromHandleFn = void* (*)(const uint64_t* handle_16b);
+-using PedSkeletonOfFn = void* (*)(void* ped);
++using PoseFkFn = void (VISE_GAME_ABI*)(void* state, float* frame, const vise::ChannelRecord* records);
++using PedFromHandleFn = void* (VISE_GAME_ABI*)(const uint64_t* handle_16b);
++using PedSkeletonOfFn = void* (VISE_GAME_ABI*)(void* ped);
+ 
+ struct AnimPoseHookState {
+     vise::core::JumpHook hook;
+@@ -2438,7 +2477,7 @@ void pose_fk_apply_thunk(void* raw)
+                                              state_addr, /*skip_shared_standin=*/true);
+ }
+ 
+-void pose_fk_detour(void* state, float* frame, const vise::ChannelRecord* records)
++void VISE_GAME_ABI pose_fk_detour(void* state, float* frame, const vise::ChannelRecord* records)
+ {
+     auto* const bridge = g_anim_pose_hook.load(std::memory_order_acquire);
+     if (!bridge)
+@@ -2766,7 +2805,7 @@ std::atomic<ShopCatalogHookState*> g_shop_catalog_hook{nullptr};
+ // Handler ABI at 0x03E8C990 is struct(48B),u64,u8,u64,i32,i32 -> i32 and it
+ // calls this impl. MSVC passes the 48-byte filter by pointer. The other five
+ // slots are forwarded whole so the original keeps every bit the handler wrote.
+-using ShopCreateCollectionFn = int32_t (*)(const void* filter48,
++using ShopCreateCollectionFn = int32_t (VISE_GAME_ABI*)(const void* filter48,
+                                            uint64_t arg1,
+                                            uint64_t arg2,
+                                            uint64_t arg3,
+@@ -2875,7 +2914,7 @@ void shop_create_post_thunk(void* raw)
+     (void)ctx.state->manager->apply_to_collection_slot(slot_base, slot_index, filter_mask);
+ }
+ 
+-int32_t shop_create_collection_detour(const void* filter48, uint64_t arg1, uint64_t arg2,
++int32_t VISE_GAME_ABI shop_create_collection_detour(const void* filter48, uint64_t arg1, uint64_t arg2,
+                                       uint64_t arg3, uint64_t arg4, uint64_t arg5)
+ {
+     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+@@ -2929,7 +2968,7 @@ void shop_blocked_post_thunk(void* raw)
+         ctx.call->result[0] = 0;
+ }
+ 
+-void shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
++void VISE_GAME_ABI shop_item_blocked_detour(Gta6NativeCallCtx* ctx)
+ {
+     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+     if (!state)
+@@ -2977,7 +3016,7 @@ void shop_cost_post_thunk(void* raw)
+         return;
+ }
+ 
+-void shop_item_cost_detour(Gta6NativeCallCtx* ctx)
++void VISE_GAME_ABI shop_item_cost_detour(Gta6NativeCallCtx* ctx)
+ {
+     auto* const state = g_shop_catalog_hook.load(std::memory_order_acquire);
+     if (!state)
+@@ -3255,12 +3294,12 @@ struct ItemCatalogBridge {
+     };
+ 
+     struct LockCall {
+-        void (*fn)(void*) = nullptr;
++        void (VISE_GAME_ABI *fn)(void*) = nullptr;
+         void* lock = nullptr;
+     };
+ 
+     struct CtorCall {
+-        using Ctor = vise::core::TextEntry* (*)(vise::core::TextEntry*);
++        using Ctor = vise::core::TextEntry* (VISE_GAME_ABI *)(vise::core::TextEntry*);
+         Ctor ctor = nullptr;
+         vise::core::TextEntry* entry = nullptr;
+         const void* get_words = nullptr;
+@@ -3419,7 +3458,7 @@ private:
+         return state;
+     }
+ 
+-    static vise::core::TextEntry* wheel_label_resolve(uint64_t* selector,
++    static vise::core::TextEntry* VISE_GAME_ABI wheel_label_resolve(uint64_t* selector,
+                                                       uint32_t key,
+                                                       bool hashed,
+                                                       void* context)
+@@ -3842,7 +3881,7 @@ void probe_script_thread_thunk(void* user)
+         g_script_bridge.cached_get_program_fn = fn4;
+     }
+ 
+-    using GetProgramFn = uintptr_t (*)(void*);
++    using GetProgramFn = uintptr_t (VISE_GAME_ABI*)(void*);
+     if (!has_readable_script_frame_stack_cached_locked(thread_addr))
+         return;
+     const uintptr_t prog = reinterpret_cast<GetProgramFn>(fn4)(ctx.script_thread);
+@@ -4209,7 +4248,7 @@ std::optional<uint32_t> read_game_frame_count() noexcept
+ thread_local bool g_in_story_tick = false;
+ thread_local uintptr_t g_active_script_thread = 0u;
+ 
+-void script_tick_detour(void* script_thread)
++void VISE_GAME_ABI script_tick_detour(void* script_thread)
+ {
+     auto* orig = reinterpret_cast<Gta6ScriptInterpFn>(g_script_bridge.original_interp.load(std::memory_order_acquire));
+ 
+@@ -4662,7 +4701,7 @@ std::size_t watch_read(uint64_t address, void* out, std::size_t length) noexcept
+     return vise::core::invoke_guarded(guarded_copy_thunk, &copy).faulted ? 0u : want;
+ }
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+ void vh_native_tap_after(void* handler, Gta6NativeCallCtx* ctx) noexcept
+ {
+     if (!handler || !ctx || g_vh_native_tap.count.load(std::memory_order_acquire) == 0u)
+@@ -4740,7 +4779,7 @@ bool hold_story_save(uint64_t hash, Gta6NativeCallCtx* ctx) noexcept
+ 
+ // The interpreter has already prepared RCX and the Win64 shadow space.
+ // Only tracer reads are guarded. The original handler retains its normal fault semantics.
+-void trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
++void VISE_GAME_ABI trace_script_call(Gta6NativeCallCtx* ctx, Gta6NativeHandlerFn handler)
+ {
+     if (g_story_save_hold.enabled()) {
+         const auto address = reinterpret_cast<uintptr_t>(handler);
+@@ -4861,7 +4900,7 @@ int vh_native_watch_bind(uint64_t id, int add, vise_vh_native_post_fn post, void
+ {
+     if (id == 0u)
+         return 0;
+-#if !VISE_NEAR_HOOK_WIN64
++#if !VISE_NEAR_HOOK_X64
+     (void)add;
+     (void)post;
+     (void)post_ctx;
+@@ -4939,13 +4978,13 @@ void vh_native_tap_shutdown() noexcept
+         g_vh_native_tap.post_ctx = nullptr;
+         g_vh_native_tap.count.store(0u, std::memory_order_release);
+     }
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+     if (g_script_trace.site)
+         (void)g_script_trace.toggle(g_tracer.is_enabled());
+ #endif
+ }
+ 
+-#if !VISE_NEAR_HOOK_WIN64
++#if !VISE_NEAR_HOOK_X64
+ void vh_native_tap_after(void*, Gta6NativeCallCtx*) noexcept {}
+ #endif
+ 
+@@ -5258,9 +5297,9 @@ void native_watch_log_result(NativeWatchState& w,
+ 
+ // Entered from the NearHook stub as detour(ctx, state). Runs the original
+ // handler exactly once whatever the logging does.
+-uint64_t native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
++uint64_t VISE_GAME_ABI native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
+ {
+-    using HandlerWithRax = uint64_t (*)(Gta6NativeCallCtx*);
++    using HandlerWithRax = uint64_t (VISE_GAME_ABI*)(Gta6NativeCallCtx*);
+     g_native_watch_in_flight.fetch_add(1u, std::memory_order_acq_rel);
+     const auto original =
+         reinterpret_cast<HandlerWithRax>(w->original.load(std::memory_order_acquire));
+@@ -5290,9 +5329,17 @@ uint64_t native_watch_detour(Gta6NativeCallCtx* ctx, NativeWatchState* w)
+ // shutdown included, so the module must never unload after.
+ bool pin_vise_core() noexcept
+ {
++#if VISE_CORE_LINUX
++    // dlopen of itself with RTLD_NODELETE: no dlclose unmaps it any more.
++    Dl_info info{};
++    if (::dladdr(reinterpret_cast<const void*>(&pin_vise_core), &info) == 0 || info.dli_fname == nullptr)
++        return false;
++    return ::dlopen(info.dli_fname, RTLD_NOW | RTLD_NOLOAD | RTLD_NODELETE) != nullptr;
++#else
+     HMODULE self = nullptr;
+     return GetModuleHandleExW(GET_MODULE_HANDLE_EX_FLAG_FROM_ADDRESS | GET_MODULE_HANDLE_EX_FLAG_PIN,
+                               reinterpret_cast<LPCWSTR>(&native_watch_detour), &self) != 0;
++#endif
+ }
+ 
+ // Removes the watches and waits briefly for calls still inside a detour, so
+@@ -5369,9 +5416,9 @@ struct TimecycleHookRemoval {
+ 
+ // Entered from the NearHook stub as detour(rcx, state). Runs the game's update
+ // exactly once, then writes the overrides.
+-uint64_t timecycle_update_detour(void* rcx, TimecycleUpdateHook* state)
++uint64_t VISE_GAME_ABI timecycle_update_detour(void* rcx, TimecycleUpdateHook* state)
+ {
+-    using Update = uint64_t (*)(void*);
++    using Update = uint64_t (VISE_GAME_ABI*)(void*);
+     const auto original = reinterpret_cast<Update>(state->original.load(std::memory_order_acquire));
+     const uint64_t rax = original != nullptr ? original(rcx) : 0u;
+     vise::core::apply_timecycle_overrides(state->native);
+@@ -5536,6 +5583,19 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
+ {
+     if (!module)
+         return std::nullopt;
++#if VISE_CORE_LINUX
++    // `module` is an address inside the library.
++    Dl_info info{};
++    if (::dladdr(module, &info) == 0 || info.dli_fname == nullptr || info.dli_fname[0] == '\0')
++        return std::nullopt;
++    std::error_code ec;
++    auto path = std::filesystem::canonical(std::filesystem::path(info.dli_fname), ec);
++    if (ec)
++        path = std::filesystem::absolute(std::filesystem::path(info.dli_fname), ec);
++    if (ec)
++        return std::nullopt;
++    return path.parent_path();
++#else
+ 
+     std::size_t capacity = 512u;
+     while (capacity <= 32768u) {
+@@ -5552,6 +5612,7 @@ std::optional<std::filesystem::path> module_directory(HMODULE module)
+     }
+ 
+     return std::nullopt;
++#endif
+ }
+ 
+ // The host owns the core module until all notifications have returned.
+@@ -5698,7 +5759,7 @@ struct TraceSession {
+         g_story_save_hold.enable(0);
+         g_autosave_job_slot.store(0, std::memory_order_release);
+         g_tracer.set_enabled(false);
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+         (void)g_script_trace.toggle(false);
+ #endif
+         g_handler_hashes.store(nullptr, std::memory_order_release);
+@@ -5738,6 +5799,11 @@ public:
+         std::filesystem::path root_path;
+         if (root_dir != nullptr && root_dir[0] != L'\0') {
+             root_path = std::filesystem::path(root_dir);
++#if VISE_CORE_LINUX
++        } else if (const char* env_root = std::getenv("VISE_ROOT_DIR");
++                   env_root != nullptr && env_root[0] != '\0') {
++            root_path = utf8_to_path(env_root);
++#endif
+         } else {
+             const auto dir = module_directory(g_core_module);
+             if (!dir.has_value() || dir->empty()) {
+@@ -6137,7 +6203,14 @@ private:
+                 }
+             } dev_bridge_outer_guard{dev_bridge, dev_bridge_state};
+ 
++#if VISE_CORE_LINUX
++            // DevBridge (a local HTTP server that evaluates scripts) is not part of the Linux core.
++            if (config.dev_bridge_enabled)
++                log(VISE_LOG_WARN, "dev_bridge is set in vise.ini, but DevBridge is not part of this build");
++            if (false) {
++#else
+             if (config.dev_bridge_enabled) {
++#endif
+                 vise::core::DevBridgeConfig db_cfg{};
+                 db_cfg.enabled = true;
+                 db_cfg.bind_address = "127.0.0.1";
+@@ -6291,7 +6364,12 @@ private:
+                 if (match)
+                     break;
+                 for (const auto& profile : profiles) {
++#if VISE_CORE_LINUX
++                    // The image the loader mapped, found in /proc/self/maps.
++                    auto candidate = vise::linux_preload::find_live_mapped_pe_for_profile(profile);
++#else
+                     auto candidate = vise::core::find_mapped_pe_for_profile(profile);
++#endif
+                     if (candidate.has_value()) {
+                         match = std::move(candidate);
+                         matched_profile = &profile;
+@@ -6551,7 +6629,7 @@ private:
+             g_tracer.clear_filters();
+             g_tracer.set_flags(trace_config.unnamed_only, true, true, 0);
+             vise::core::NativeTracer::HookControl control = nullptr;
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+             if (matched_profile->build == "1.0.2.1" && !hashes->empty() &&
+                 match->identity.image_size >= ScriptTraceHook::site_rva + ScriptTraceHook::expected.size()) {
+                 auto* site = reinterpret_cast<uint8_t*>(matched_base + ScriptTraceHook::site_rva);
+@@ -7518,7 +7596,7 @@ private:
+                         change_prologue, &hook_error, &change_trampoline);
+                 const bool change_ok = change_stock || change_chained;
+                 if (count_ok && change_ok) {
+-                    g_game_ui.game.settings_value_change = reinterpret_cast<void (*)(void*, void*)>(
++                    g_game_ui.game.settings_value_change = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(
+                         change_trampoline.load(std::memory_order_acquire));
+                     if (change_chained)
+                         log(VISE_LOG_INFO, "game ui: settings change hook chained in front of LMB relay");
+@@ -8213,11 +8291,15 @@ private:
+                 std::condition_variable& wait_cv;
+                 std::atomic_bool reload_requested{false};
+             } vicehook_services{core, game_ui_api, wait_mutex_, wait_cv_};
++#if VISE_CORE_LINUX
++            const std::string vicehook_layer = "VISE";
++#else
+             wchar_t launcher_path[MAX_PATH]{};
+             const DWORD launcher_length = GetModuleFileNameW(nullptr, launcher_path, MAX_PATH);
+             const std::string vicehook_layer = launcher_length && launcher_length < MAX_PATH
+                 ? "VISE (" + path_to_utf8(std::filesystem::path(launcher_path).filename()) + ")"
+                 : "VISE";
++#endif
+             const std::string vicehook_log = path_to_utf8(root_path / L"vise.log");
+             constexpr std::array<uint8_t, 13> autosave_job_check{
+                 0x48, 0x8B, 0x0D, 0x8D, 0x71, 0xFF, 0x04, 0xB0, 0x01, 0x83, 0x79, 0x08, 0x01};
+@@ -8324,6 +8406,13 @@ private:
+             };
+ #endif
+             vise::compat::ViceHookHostAttachment vicehook_compat(core);
++#if VISE_CORE_LINUX
++            // ViceHook and the plugins built against it are Windows DLLs: none loads on Linux.
++            (void)vicehook_options;
++            const auto attach_vicehook = [] { return false; };
++            const bool defer_vicehook = false;
++            log(VISE_LOG_INFO, "ViceHook compatibility: not on Linux (its plugins are Windows DLLs)");
++#else
+             using vise::offline::detail::inspect_vicehook_binary;
+             using vise::offline::detail::ViceHookBinary;
+             const auto attach_vicehook = [&] {
+@@ -8349,9 +8438,10 @@ private:
+             } else {
+                 (void)attach_vicehook();
+             }
++#endif
+             vise::offline::PluginManager manager(core, {
+                 .watch = config.enable_plugin_watch,
+-                .extension = u8".asi",
++                .extension = VISE_PLUGIN_EXTENSION,
+                 .dispatch_mutex = &g_core_dispatch_mutex,
+                 .prepare_load = [&](const auto& target, const auto& source) {
+                     if (!defer_vicehook || vicehook_compat.attached() ||
+@@ -8389,6 +8479,19 @@ private:
+                     "plugins directory unavailable: '" + path_to_utf8(plugins_dir) + "'");
+             }
+ 
++#if VISE_CORE_LINUX
++            // Overlay calls reach the core from now until its plugins start to unload.
++            g_overlay_core.store(&core, std::memory_order_release);
++            struct OverlayCoreClear {
++                ~OverlayCoreClear()
++                {
++                    std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
++                    g_overlay_core.store(nullptr, std::memory_order_release);
++                    g_input_capture.store(0, std::memory_order_relaxed);
++                }
++            };
++            std::optional<OverlayCoreClear> overlay_core_clear{std::in_place};
++#endif
+             const auto report = manager.load_directory(plugins_dir);
+             StartupRetirement startup_retirement;
+             const bool coordinator_1021 = matched_profile->build == "1.0.2.1" &&
+@@ -8414,7 +8517,7 @@ private:
+ 
+             const auto luau_set_gameui_bridge =
+                 manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
+-                    "vise_luau_set_gameui_bridge", "vise-luau.asi");
++                    "vise_luau_set_gameui_bridge", VISE_LUAU_PLUGIN_FILE);
+             bool luau_gameui_bound = false;
+             if (luau_set_gameui_bridge != nullptr) {
+                 const vise_status_t bound = luau_set_gameui_bridge(game_ui_api);
+@@ -8432,7 +8535,7 @@ private:
+ 
+             const auto luau_set_spawn_bridge =
+                 manager.find_loaded_symbol<vise_luau_set_spawn_bridge_fn>(
+-                    "vise_luau_set_spawn_bridge", "vise-luau.asi");
++                    "vise_luau_set_spawn_bridge", VISE_LUAU_PLUGIN_FILE);
+             bool luau_spawn_bound = false;
+             if (luau_set_spawn_bridge != nullptr) {
+                 const vise_status_t bound = luau_set_spawn_bridge(g_spawn_interceptor.api());
+@@ -8448,7 +8551,7 @@ private:
+ 
+             const auto luau_set_anim_pose_bridge =
+                 manager.find_loaded_symbol<vise_luau_set_anim_pose_bridge_fn>(
+-                    "vise_luau_set_anim_pose_bridge", "vise-luau.asi");
++                    "vise_luau_set_anim_pose_bridge", VISE_LUAU_PLUGIN_FILE);
+             bool luau_anim_pose_bound = false;
+             if (luau_set_anim_pose_bridge != nullptr) {
+                 const vise_status_t bound = luau_set_anim_pose_bridge(anim_pose_bridge.api());
+@@ -8466,7 +8569,7 @@ private:
+ 
+             const auto luau_set_shop_bridge =
+                 manager.find_loaded_symbol<vise_luau_set_shop_bridge_fn>(
+-                    "vise_luau_set_shop_bridge", "vise-luau.asi");
++                    "vise_luau_set_shop_bridge", VISE_LUAU_PLUGIN_FILE);
+             bool luau_shop_bound = false;
+             if (luau_set_shop_bridge != nullptr) {
+                 const vise_status_t bound = luau_set_shop_bridge(shop_catalog_bridge.api());
+@@ -8515,7 +8618,7 @@ private:
+             if (config.enable_luau_watch) {
+                 const auto watch_dir =
+                     manager.find_loaded_symbol<vise_luau_watch_directory_fn>(
+-                        "vise_luau_watch_directory", "vise-luau.asi");
++                        "vise_luau_watch_directory", VISE_LUAU_PLUGIN_FILE);
+                 if (watch_dir != nullptr) {
+                     std::error_code scripts_ec;
+                     if (std::filesystem::is_directory(scripts_dir, scripts_ec) && !scripts_ec) {
+@@ -8579,16 +8682,16 @@ private:
+             std::jthread overlay_install;
+             if (config.enable_overlay) {
+                 luau_set_ui_bridge = manager.find_loaded_symbol<vise_luau_set_ui_bridge_fn>(
+-                    "vise_luau_set_ui_bridge", "vise-luau.asi");
++                    "vise_luau_set_ui_bridge", VISE_LUAU_PLUGIN_FILE);
+                 const auto luau_dispatch_ui =
+                     manager.find_loaded_symbol<vise_luau_dispatch_ui_fn>(
+-                        "vise_luau_dispatch_ui", "vise-luau.asi");
++                        "vise_luau_dispatch_ui", VISE_LUAU_PLUGIN_FILE);
+ 
+                 const bool vise_menu_loaded =
+-                    manager.find_loaded_symbol<const void*>("vise_menu_get_ext_v1", "vise-menu.asi") != nullptr;
++                    manager.find_loaded_symbol<const void*>("vise_menu_get_ext_v1", VISE_MENU_PLUGIN_FILE) != nullptr;
+                 const auto menu_install_pending =
+                     manager.find_loaded_symbol<bool (VISE_CALL*)() noexcept>(
+-                        "vise_menu_dx12_install_pending", "vise-menu.asi");
++                        "vise_menu_dx12_install_pending", VISE_MENU_PLUGIN_FILE);
+ 
+                 vise::core::Dx12ImGuiOverlay::Config overlay_cfg{};
+                 overlay_cfg.prefer_warp = false;
+@@ -8762,19 +8865,20 @@ private:
+ #endif
+ 
+             // Stop DevBridge BEFORE overlay, script bridge, core, or plugin manager unwind.
++#if !VISE_CORE_LINUX
+             {
+                 const auto luau_dev_list =
+                     manager.find_loaded_symbol<vise_luau_dev_list_scripts_fn>(
+-                        "vise_luau_dev_list_scripts", "vise-luau.asi");
++                        "vise_luau_dev_list_scripts", VISE_LUAU_PLUGIN_FILE);
+                 const auto luau_dev_reload =
+                     manager.find_loaded_symbol<vise_luau_dev_reload_fn>(
+-                        "vise_luau_dev_reload", "vise-luau.asi");
++                        "vise_luau_dev_reload", VISE_LUAU_PLUGIN_FILE);
+                 const auto luau_dev_eval =
+                     manager.find_loaded_symbol<vise_luau_dev_eval_fn>(
+-                        "vise_luau_dev_eval", "vise-luau.asi");
++                        "vise_luau_dev_eval", VISE_LUAU_PLUGIN_FILE);
+                 const auto menu_dev_state =
+                     manager.find_loaded_symbol<vise_menu_dev_state_fn>(
+-                        "vise_menu_dev_state", "vise-menu.asi");
++                        "vise_menu_dev_state", VISE_MENU_PLUGIN_FILE);
+                 std::lock_guard<std::mutex> lock(dev_bridge_state.mutex);
+                 dev_bridge_state.build = matched_profile->build;
+                 dev_bridge_state.core = &core;
+@@ -8784,6 +8888,7 @@ private:
+                 dev_bridge_state.luau_eval = luau_dev_eval;
+                 dev_bridge_state.menu_state = menu_dev_state;
+             }
++#endif
+             struct DevBridgeSessionGuard {
+                 DevBridgeStopGuard& outer;
+                 ~DevBridgeSessionGuard() { outer.reset(); }
+@@ -8846,7 +8951,7 @@ private:
+                         std::to_string(kNativeWatchMaxDumps) + " calls each)");
+             }
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+             if (vicehook_compat.attached() && using_script_thread_hook &&
+                 g_script_trace.site == reinterpret_cast<uint8_t*>(matched_base + ScriptTraceHook::site_rva)) {
+                 const auto op = matched_base + 0x03E8EB30u;
+@@ -9039,6 +9144,9 @@ private:
+             const auto phase2_tid = startup_participation.phase2_thread.load();
+             if (phase2_tid != 0u)
+                 log(VISE_LOG_INFO, "Phase 2 notification thread=" + std::to_string(phase2_tid));
++#if VISE_CORE_LINUX
++            overlay_core_clear.reset(); // no overlay call reaches the core once plugins unload
++#endif
+             manager.unload_all();
+             vicehook_compat.detach();
+             g_luau_watch_active.store(0u, std::memory_order_relaxed);
+@@ -9120,10 +9228,181 @@ void log_runtime_message(vise_log_level_t level, std::string_view message) noexc
+     runtime().log_message(level, message);
+ }
+ 
++#if VISE_CORE_LINUX
++// The overlay host on Linux. Windows draws VISE's overlay with its own Dear ImGui on DX12;
++// here the process that runs the game draws it (nativ64 with vkx's interface). That host gives
++// its draw table (laid out as vise_luau_ui_bridge_v1), calls vise_core_overlay_frame at each
++// present on the thread that draws, and sends the game window's keys as Windows virtual keys.
++// Plugins' UI tabs, HUD callbacks and key callbacks run from those calls.
++
++std::string overlay_text(vise_str_view_t text)
++{
++    return (text.data != nullptr && text.len > 0u) ? std::string(text.data, text.len) : std::string();
++}
++
++void VISE_CALL overlay_draw_rect(void*, float x, float y, float w, float h, float r, float g,
++                                 float b, float a, float rounding)
++{
++    if (g_ui_bridge.draw_rect)
++        g_ui_bridge.draw_rect(g_ui_bridge.ctx, x, y, w, h, r, g, b, a, rounding);
++}
++
++void VISE_CALL overlay_draw_rect_outline(void*, float x, float y, float w, float h, float r,
++                                         float g, float b, float a, float rounding,
++                                         float thickness)
++{
++    if (g_ui_bridge.draw_rect_outline)
++        g_ui_bridge.draw_rect_outline(g_ui_bridge.ctx, x, y, w, h, r, g, b, a, rounding,
++                                      thickness);
++}
++
++void VISE_CALL overlay_draw_line(void*, float x1, float y1, float x2, float y2, float r, float g,
++                                 float b, float a, float thickness)
++{
++    if (g_ui_bridge.draw_line)
++        g_ui_bridge.draw_line(g_ui_bridge.ctx, x1, y1, x2, y2, r, g, b, a, thickness);
++}
++
++// The interface's default typeface: font_scale and size_px only scale the measure (the host
++// draws one size); weights draw regular.
++void VISE_CALL overlay_measure_text(void*, vise_str_view_t text, float font_scale, float* out_w,
++                                    float* out_h)
++{
++    float w = 0.0f, h = 0.0f;
++    const std::string s = overlay_text(text);
++    if (g_ui_bridge.measure_text && !s.empty())
++        g_ui_bridge.measure_text(g_ui_bridge.ctx, s.c_str(), 0u, &w, &h);
++    const float scale = (font_scale > 0.0f && font_scale < 16.0f) ? font_scale : 1.0f;
++    if (out_w)
++        *out_w = w * scale;
++    if (out_h)
++        *out_h = h * scale;
++}
++
++void VISE_CALL overlay_draw_text(void*, float x, float y, vise_str_view_t text, float,
++                                 float r, float g, float b, float a, int32_t align)
++{
++    const std::string s = overlay_text(text);
++    if (s.empty() || !g_ui_bridge.draw_text)
++        return;
++    if (align != VISE_TEXT_ALIGN_LEFT && g_ui_bridge.measure_text) {
++        float w = 0.0f, h = 0.0f;
++        g_ui_bridge.measure_text(g_ui_bridge.ctx, s.c_str(), 0u, &w, &h);
++        x -= (align == VISE_TEXT_ALIGN_CENTER) ? w * 0.5f : w;
++    }
++    g_ui_bridge.draw_text(g_ui_bridge.ctx, x, y, s.c_str(), r, g, b, a);
++}
++
++void VISE_CALL overlay_draw_text_px(void* ctx, float x, float y, vise_str_view_t text,
++                                    float size_px, int32_t, float r, float g, float b, float a,
++                                    int32_t align)
++{
++    if (!(size_px > 0.0f) || size_px > 1.0e4f)
++        return;
++    overlay_draw_text(ctx, x, y, text, 1.0f, r, g, b, a, align);
++}
++
++void VISE_CALL overlay_measure_text_px(void* ctx, vise_str_view_t text, float size_px, int32_t,
++                                       float* out_w, float* out_h)
++{
++    if (!(size_px > 0.0f) || size_px > 1.0e4f) {
++        if (out_w)
++            *out_w = 0.0f;
++        if (out_h)
++            *out_h = 0.0f;
++        return;
++    }
++    overlay_measure_text(ctx, text, 1.0f, out_w, out_h);
++}
++
++void observe_overlay_tab(void*, vise_str_view_t name) noexcept
++{
++    try {
++        if (g_ui_bridge.separator)
++            g_ui_bridge.separator(g_ui_bridge.ctx);
++        const std::string s = overlay_text(name);
++        if (g_ui_bridge.text && !s.empty())
++            g_ui_bridge.text(g_ui_bridge.ctx, s.c_str());
++    } catch (...) {
++    }
++}
++
++int overlay_frame(int overlay_open)
++{
++    if (!g_ui_bridge_set.load(std::memory_order_acquire))
++        return 0;
++    std::unique_lock<std::mutex> lock(g_overlay_mutex, std::try_to_lock);
++    if (!lock.owns_lock())
++        return 0;
++    auto* core = g_overlay_core.load(std::memory_order_acquire);
++    if (core == nullptr)
++        return 0;
++    if (overlay_open != 0 && core->ui_count() > 0u && g_ui_bridge.begin_window &&
++        g_ui_bridge.end_window) {
++        // Like the "Registered UI Tabs" list of the Windows status window.
++        std::unique_lock<std::mutex> dispatch(g_core_dispatch_mutex, std::try_to_lock);
++        if (dispatch.owns_lock()) {
++            if (g_ui_bridge.begin_window(g_ui_bridge.ctx, "VISE plugins", -1.0f, -1.0f, -1.0f,
++                                         -1.0f, 0u) != 0)
++                (void)core->dispatch_ui(&observe_overlay_tab, nullptr);
++            g_ui_bridge.end_window(g_ui_bridge.ctx);
++        }
++    }
++    if (core->hud_count() > 0u) {
++        vise_draw_api_v1 draw{};
++        draw.size = sizeof(vise_draw_api_v1);
++        if (g_ui_bridge.get_viewport_size)
++            g_ui_bridge.get_viewport_size(g_ui_bridge.ctx, &draw.viewport_width,
++                                          &draw.viewport_height);
++        draw.draw_rect = &overlay_draw_rect;
++        draw.draw_rect_outline = &overlay_draw_rect_outline;
++        draw.draw_line = &overlay_draw_line;
++        draw.draw_text = &overlay_draw_text;
++        draw.measure_text = &overlay_measure_text;
++        draw.draw_text_px = &overlay_draw_text_px;
++        draw.measure_text_px = &overlay_measure_text_px;
++        (void)core->dispatch_hud(&draw);
++    }
++    return 1;
++}
++
++int overlay_key(uint32_t vk, int down, uint32_t modifiers)
++{
++    std::lock_guard<std::mutex> lock(g_overlay_mutex);
++    auto* core = g_overlay_core.load(std::memory_order_acquire);
++    if (core == nullptr || core->key_count() == 0u)
++        return 0;
++    return core->dispatch_key(vk, down != 0, modifiers) == VISE_OK ? 1 : 0;
++}
++
++
++// Started by the library's constructor unless the host starts it later itself
++// (VISE_LINUX_DISABLE=1, then vise_core_bootstrap_utf8), as the old Linux core was.
++__attribute__((constructor, used)) void vise_linux_core_init()
++{
++    if (const char* disabled = std::getenv("VISE_LINUX_DISABLE");
++        disabled != nullptr && std::string_view(disabled) == "1")
++        return;
++    try {
++        (void)runtime().bootstrap(nullptr);
++    } catch (...) {
++    }
++}
++
++__attribute__((destructor, used)) void vise_linux_core_fini()
++{
++    try {
++        runtime().shutdown();
++    } catch (...) {
++    }
++}
++#endif
++
+ } // namespace
+ 
+ extern "C" {
+ 
++#ifdef _WIN32
+ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
+ {
+     (void)reserved;
+@@ -9133,6 +9412,7 @@ BOOL WINAPI DllMain(HINSTANCE hinst, DWORD reason, LPVOID reserved)
+     }
+     return TRUE;
+ }
++#endif
+ 
+ // Only the original v1 filesystem barrier may trigger resolver installation.
+ // A Phase 2 notification alone never calls this function.
+@@ -9268,7 +9548,9 @@ VISE_CORE_API int VISE_CALL vise_core_get_native_tracer_bridge(void* out, uint32
+ 
+ VISE_CORE_API void VISE_CALL vise_core_set_input_capture(int active)
+ {
+-#if defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
++#if VISE_CORE_LINUX
++    g_input_capture.store(active != 0 ? 1 : 0, std::memory_order_relaxed);
++#elif defined(VISE_CORE_HAS_DX12_OVERLAY) && VISE_CORE_HAS_DX12_OVERLAY
+     std::lock_guard<std::mutex> ov_lock(g_active_overlay_mutex);
+     if (g_active_dx12_overlay != nullptr) {
+         const bool on = (active != 0);
+@@ -9284,7 +9566,17 @@ VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t b
+ {
+     if (out_bridge == nullptr || bridge_size < sizeof(uint32_t))
+         return 0;
+-#ifdef _WIN32
++#if VISE_CORE_LINUX
++    // The host's table (vise_core_set_ui_bridge), once it gave one.
++    if (!g_ui_bridge.size || !g_ui_bridge_set.load(std::memory_order_acquire))
++        return 0;
++    vise_luau_ui_bridge_v1 bridge = g_ui_bridge;
++    const uint32_t copy_size =
++        bridge_size < sizeof(bridge) ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
++    bridge.size = copy_size;
++    std::memcpy(out_bridge, &bridge, copy_size);
++    return 1;
++#elif defined(_WIN32)
+     auto bridge = vise::core::make_imgui_ui_draw_bridge();
+     const uint32_t copy_size =
+         bridge_size < sizeof(bridge) ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
+@@ -9311,6 +9603,45 @@ VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api
+     return 1;
+ }
+ 
++#if VISE_CORE_LINUX
++VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t bridge_size)
++{
++    // Once: a host gives one table that lives as long as the process.
++    if (bridge == nullptr || bridge_size < sizeof(vise_luau_ui_bridge_v1))
++        return 0;
++    std::lock_guard<std::mutex> lock(g_overlay_mutex);
++    if (g_ui_bridge_set.load(std::memory_order_acquire))
++        return 0;
++    std::memcpy(&g_ui_bridge, bridge, sizeof(vise_luau_ui_bridge_v1));
++    g_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
++    g_ui_bridge_set.store(true, std::memory_order_release);
++    return 1;
++}
++
++VISE_CORE_API int VISE_CALL vise_core_overlay_frame(int overlay_open)
++{
++    try {
++        return overlay_frame(overlay_open);
++    } catch (...) {
++        return 0;
++    }
++}
++
++VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_t modifiers)
++{
++    try {
++        return overlay_key(vk, down, modifiers);
++    } catch (...) {
++        return 0;
++    }
++}
++
++VISE_CORE_API int VISE_CALL vise_core_input_capture(void)
++{
++    return g_input_capture.load(std::memory_order_relaxed);
++}
++#endif
++
+ VISE_CORE_API void VISE_CALL vise_core_set_menu_open(int32_t open)
+ {
+     const bool is_open = (open != 0);
+diff --git a/core/src/frag_breaking.cpp b/core/src/frag_breaking.cpp
+index ae1b60f..d92704d 100644
+--- a/core/src/frag_breaking.cpp
++++ b/core/src/frag_breaking.cpp
+@@ -165,11 +165,11 @@ const char* resolve_frag_breaking(uintptr_t image_base, FragBreakingGame& out) n
+     if (!call.matches)
+         return "the fragment code's bytes differ from 1.0.2.1";
+     out = {};
+-    out.resolve_entity = reinterpret_cast<void* (*)(const void*)>(image_base + kResolveEntityRva);
+-    out.frag_instance = reinterpret_cast<void* (*)(void*)>(image_base + kFragInstanceRva);
+-    out.set_disable_breaking = reinterpret_cast<void (*)(void*, bool)>(image_base + kDisableBreakingRva);
++    out.resolve_entity = reinterpret_cast<void* (VISE_GAME_ABI *)(const void*)>(image_base + kResolveEntityRva);
++    out.frag_instance = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(image_base + kFragInstanceRva);
++    out.set_disable_breaking = reinterpret_cast<void (VISE_GAME_ABI *)(void*, bool)>(image_base + kDisableBreakingRva);
+     out.set_disable_frag_damage =
+-        reinterpret_cast<void (*)(void*, bool)>(image_base + kDisableFragDamageRva);
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, bool)>(image_base + kDisableFragDamageRva);
+     return nullptr;
+ }
+ 
+diff --git a/core/src/hud_hint.cpp b/core/src/hud_hint.cpp
+index 636ca72..86e0db5 100644
+--- a/core/src/hud_hint.cpp
++++ b/core/src/hud_hint.cpp
+@@ -126,7 +126,7 @@ bool read_text(const void* source, std::string& out) noexcept
+ }
+ 
+ struct LockCall {
+-    void (*fn)(void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*) = nullptr;
+     void* lock = nullptr;
+ };
+ 
+@@ -190,15 +190,15 @@ bool resolve_hud_hint(const HudHintHook& hook, uint64_t image_base, uint32_t ima
+     };
+     HudHintGame game{};
+     game.native_lock = at(hook.native_lock);
+-    game.lock = reinterpret_cast<void (*)(void*)>(at(hook.lock));
+-    game.unlock = reinterpret_cast<void (*)(void*)>(at(hook.unlock));
+-    game.message_manager = reinterpret_cast<void* (*)()>(at(hook.message_manager));
+-    game.allocate = reinterpret_cast<void* (*)(uint64_t)>(at(hook.allocate));
++    game.lock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.lock));
++    game.unlock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.unlock));
++    game.message_manager = reinterpret_cast<void* (VISE_GAME_ABI*)()>(at(hook.message_manager));
++    game.allocate = reinterpret_cast<void* (VISE_GAME_ABI*)(uint64_t)>(at(hook.allocate));
+     game.base_init =
+-        reinterpret_cast<void* (*)(void*, uint32_t, void*, void*)>(at(hook.base_init));
+-    game.part_init = reinterpret_cast<void* (*)(void*)>(at(hook.part_init));
+-    game.set_string = reinterpret_cast<void (*)(void*, const char*)>(at(hook.set_string));
+-    game.post = reinterpret_cast<uint32_t (*)(void*, uint32_t, void*)>(at(hook.post));
++        reinterpret_cast<void* (VISE_GAME_ABI*)(void*, uint32_t, void*, void*)>(at(hook.base_init));
++    game.part_init = reinterpret_cast<void* (VISE_GAME_ABI*)(void*)>(at(hook.part_init));
++    game.set_string = reinterpret_cast<void (VISE_GAME_ABI*)(void*, const char*)>(at(hook.set_string));
++    game.post = reinterpret_cast<uint32_t (VISE_GAME_ABI*)(void*, uint32_t, void*)>(at(hook.post));
+     game.vtable = at(hook.vtable);
+     game.vtable2 = at(hook.vtable2);
+     out = game;
+diff --git a/core/src/interaction_text.cpp b/core/src/interaction_text.cpp
+index a73b7b2..3a457c3 100644
+--- a/core/src/interaction_text.cpp
++++ b/core/src/interaction_text.cpp
+@@ -96,7 +96,7 @@ bool read_text(const void* source, TextRead& read) noexcept
+ }
+ 
+ struct LockCall {
+-    void (*fn)(void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*) = nullptr;
+     void* lock = nullptr;
+ };
+ 
+@@ -107,7 +107,7 @@ void lock_thunk(void* user)
+ }
+ 
+ struct SetTextCall {
+-    void (*fn)(int32_t, const char*) = nullptr;
++    void (VISE_GAME_ABI* fn)(int32_t, const char*) = nullptr;
+     int32_t id = 0;
+     const char* text = nullptr;
+ };
+@@ -142,9 +142,9 @@ bool resolve_interaction_text(const InteractionTextHook& hook, uint64_t image_ba
+     };
+     InteractionTextGame game{};
+     game.native_lock = at(hook.native_lock);
+-    game.lock = reinterpret_cast<void (*)(void*)>(at(hook.lock));
+-    game.unlock = reinterpret_cast<void (*)(void*)>(at(hook.unlock));
+-    game.set_text = reinterpret_cast<void (*)(int32_t, const char*)>(at(hook.set_text));
++    game.lock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.lock));
++    game.unlock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.unlock));
++    game.set_text = reinterpret_cast<void (VISE_GAME_ABI*)(int32_t, const char*)>(at(hook.set_text));
+     out = game;
+     return true;
+ }
+diff --git a/core/src/item_give.cpp b/core/src/item_give.cpp
+index f029741..49e05b4 100644
+--- a/core/src/item_give.cpp
++++ b/core/src/item_give.cpp
+@@ -6,7 +6,7 @@ namespace vise::core {
+ namespace {
+ 
+ struct PinCall {
+-    void (*fn)(void*, void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*, void*) = nullptr;
+     void* holder = nullptr;
+     void* task = nullptr;
+ };
+diff --git a/core/src/model_outfits.cpp b/core/src/model_outfits.cpp
+index d7919e2..a223224 100644
+--- a/core/src/model_outfits.cpp
++++ b/core/src/model_outfits.cpp
+@@ -81,12 +81,12 @@ bool resolve_model_outfits(const ModelOutfitsHook& hook, uint64_t image_base, ui
+         !in_image(hook.request, image_base, image_size))
+         return false;
+     ModelOutfitsGame game{};
+-    game.outfits = reinterpret_cast<const void* (*)(uint64_t)>(
++    game.outfits = reinterpret_cast<const void* (VISE_GAME_ABI*)(uint64_t)>(
+         static_cast<uintptr_t>(image_base + hook.outfits));
+-    game.outfit_id = reinterpret_cast<void* (*)(void*, uint64_t, uint32_t)>(
++    game.outfit_id = reinterpret_cast<void* (VISE_GAME_ABI*)(void*, uint64_t, uint32_t)>(
+         static_cast<uintptr_t>(image_base + hook.outfit_id));
+     game.request =
+-        reinterpret_cast<void (*)(void*, const void*, uint8_t, const void*, const void*, const void*)>(
++        reinterpret_cast<void (VISE_GAME_ABI*)(void*, const void*, uint8_t, const void*, const void*, const void*)>(
+             static_cast<uintptr_t>(image_base + hook.request));
+     out = game;
+     return true;
+diff --git a/core/src/object_spawn.cpp b/core/src/object_spawn.cpp
+index 6ba091c..ce43547 100644
+--- a/core/src/object_spawn.cpp
++++ b/core/src/object_spawn.cpp
+@@ -10,7 +10,7 @@ namespace {
+ 
+ constexpr uint64_t kCreateObjectNoOffsetHash = 0xB5D931480F975EE7ull;
+ 
+-using GameNativeHandler = void (*)(ObjectSpawnCall*);
++using GameNativeHandler = void (VISE_GAME_ABI*)(ObjectSpawnCall*);
+ 
+ constexpr std::size_t kMaxArgs = 32u;
+ // World coordinate bounds verified from the game's spawn validator (0x04C217D0).
+@@ -44,7 +44,7 @@ void call_handler_thunk(void* user)
+ }
+ 
+ struct PinCall {
+-    void (*fn)(void*, void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*, void*) = nullptr;
+     void* holder = nullptr;
+     void* task = nullptr;
+ };
+diff --git a/core/src/objective_text.cpp b/core/src/objective_text.cpp
+index 88de334..a1d44c1 100644
+--- a/core/src/objective_text.cpp
++++ b/core/src/objective_text.cpp
+@@ -92,7 +92,7 @@ void clear_thunk(void* user)
+ }
+ 
+ struct LockCall {
+-    void (*fn)(void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*) = nullptr;
+     void* lock = nullptr;
+ };
+ 
+@@ -161,12 +161,12 @@ bool resolve_objective_text(const ObjectiveTextHook& hook, uint64_t image_base,
+     };
+     ObjectiveTextGame game{};
+     game.native_lock = at(hook.native_lock);
+-    game.lock = reinterpret_cast<void (*)(void*)>(at(hook.lock));
+-    game.unlock = reinterpret_cast<void (*)(void*)>(at(hook.unlock));
+-    game.manager = reinterpret_cast<void* (*)()>(at(hook.manager));
+-    game.set_text = reinterpret_cast<void (*)(void*, const char*)>(at(hook.set_text));
+-    game.print = reinterpret_cast<void (*)(void*, int32_t)>(at(hook.print));
+-    game.clear = reinterpret_cast<void (*)(void*)>(at(hook.clear));
++    game.lock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.lock));
++    game.unlock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.unlock));
++    game.manager = reinterpret_cast<void* (VISE_GAME_ABI*)()>(at(hook.manager));
++    game.set_text = reinterpret_cast<void (VISE_GAME_ABI*)(void*, const char*)>(at(hook.set_text));
++    game.print = reinterpret_cast<void (VISE_GAME_ABI*)(void*, int32_t)>(at(hook.print));
++    game.clear = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.clear));
+     out = game;
+     return true;
+ }
+diff --git a/core/src/outfit_collections.cpp b/core/src/outfit_collections.cpp
+index 4d1eeb1..55d8b8c 100644
+--- a/core/src/outfit_collections.cpp
++++ b/core/src/outfit_collections.cpp
+@@ -8,7 +8,7 @@ namespace vise::core {
+ namespace {
+ 
+ struct RequestCall {
+-    bool (*fn)(uint32_t, uint8_t, const void*, const void*) = nullptr;
++    bool (VISE_GAME_ABI* fn)(uint32_t, uint8_t, const void*, const void*) = nullptr;
+     uint32_t collection = 0u;
+     bool taken = false;
+ };
+@@ -35,7 +35,7 @@ bool resolve_outfit_collections(const OutfitCollectionsHook& hook, uint64_t imag
+     if (address > std::numeric_limits<uintptr_t>::max())
+         return false;
+     OutfitCollectionsGame game{};
+-    game.request = reinterpret_cast<bool (*)(uint32_t, uint8_t, const void*, const void*)>(
++    game.request = reinterpret_cast<bool (VISE_GAME_ABI*)(uint32_t, uint8_t, const void*, const void*)>(
+         static_cast<uintptr_t>(address));
+     out = game;
+     return true;
+diff --git a/core/src/outfit_items.cpp b/core/src/outfit_items.cpp
+index 07c825d..e3efb5b 100644
+--- a/core/src/outfit_items.cpp
++++ b/core/src/outfit_items.cpp
+@@ -81,9 +81,9 @@ bool resolve_outfit_items(const OutfitItemsHook& hook, uint64_t image_base, uint
+         return false;
+     OutfitItemsGame game{};
+     game.lock = reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + hook.lock));
+-    game.enter = reinterpret_cast<void (*)(void*)>(static_cast<uintptr_t>(image_base + hook.enter));
+-    game.leave = reinterpret_cast<void (*)(void*)>(static_cast<uintptr_t>(image_base + hook.leave));
+-    game.record = reinterpret_cast<const void* (*)(uint32_t)>(
++    game.enter = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(static_cast<uintptr_t>(image_base + hook.enter));
++    game.leave = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(static_cast<uintptr_t>(image_base + hook.leave));
++    game.record = reinterpret_cast<const void* (VISE_GAME_ABI*)(uint32_t)>(
+         static_cast<uintptr_t>(image_base + hook.record));
+     out = game;
+     return true;
+diff --git a/core/src/ped_spawn.cpp b/core/src/ped_spawn.cpp
+index a0d46cf..00eb869 100644
+--- a/core/src/ped_spawn.cpp
++++ b/core/src/ped_spawn.cpp
+@@ -11,7 +11,7 @@ namespace {
+ 
+ constexpr uint64_t kCreatePedOutfitVariantHash = 0x84FAC91ED5FE7B56ull;
+ 
+-using GameNativeHandler = void (*)(PedSpawnCall*);
++using GameNativeHandler = void (VISE_GAME_ABI*)(PedSpawnCall*);
+ 
+ constexpr std::size_t kMaxArgs = 32u;
+ // PED::_CREATE_PED_OUTFIT rejects |x| or |y| at or beyond this bound.
+@@ -44,7 +44,7 @@ void call_handler_thunk(void* user)
+ }
+ 
+ struct PinCall {
+-    void (*fn)(void*, void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*, void*) = nullptr;
+     void* holder = nullptr;
+     void* task = nullptr;
+ };
+diff --git a/core/src/save_blob.cpp b/core/src/save_blob.cpp
+index 56af54b..ff45de8 100644
+--- a/core/src/save_blob.cpp
++++ b/core/src/save_blob.cpp
+@@ -25,6 +25,24 @@
+ #  include <cstdio>
+ #  include <cstring>
+ #  include <unordered_map>
++#  define VISE_SAVE_BLOB_LIVE 1
++#elif defined(__linux__) && defined(__x86_64__)
++// Linux: the title run natively; its imports and game-save runtime are the host's (nativ64),
++// reached with the Windows x64 convention.
++#  include "win32_shim_linux.hpp"
++#  include <vise/game_abi.hpp>
++#  include <array>
++#  include <atomic>
++#  include <cstdarg>
++#  include <cstdio>
++#  include <cstring>
++#  include <unordered_map>
++using namespace vise::core::win32_shim;
++#  define __stdcall VISE_GAME_ABI
++#  define VISE_SAVE_BLOB_CALLER() __builtin_return_address(0)
++#  define VISE_SAVE_BLOB_LIVE 1
++#else
++#  define VISE_SAVE_BLOB_LIVE 0
+ #endif
+ 
+ namespace vise::core {
+@@ -224,11 +242,11 @@ void reset()
+ 
+ } // namespace save_blob_state
+ 
+-#ifdef _WIN32
++#if VISE_SAVE_BLOB_LIVE
+ 
+ namespace {
+ 
+-using HR = long;
++using HR = std::int32_t; // HRESULT: 32 bits, as Windows' long
+ 
+ // The game save provider and the interface id the 1.0.2.1 title asks for.
+ constexpr GUID provider_id = {0x704c3f58u, 0xe629u, 0x4cc2u,
+@@ -670,6 +688,8 @@ const char* install_save_blob(std::uint64_t image_base, SaveBlobLog log,
+ {
+     if (g_installed.load())
+         return "already installed";
++    if (image_base == 0u)
++        return "no title image";
+     g_log = log;
+     g_image_base = image_base;
+     // A runner that maps the title itself may bind its imports after VISE
+diff --git a/core/src/story_flow.cpp b/core/src/story_flow.cpp
+index 123a7bd..f8dbca9 100644
+--- a/core/src/story_flow.cpp
++++ b/core/src/story_flow.cpp
+@@ -1,4 +1,5 @@
+ #include <vise/story_flow.hpp>
++#include <vise/game_abi.hpp>
+ 
+ #include <vise/fault_guard.hpp>
+ #include <vise/save_blob.hpp>
+@@ -21,6 +22,15 @@
+ #endif
+ #include <windows.h>
+ #include <intrin.h>
++#define VISE_STORY_LIVE 1
++#elif defined(__linux__) && defined(__x86_64__)
++// Linux: the title run natively, its TEB on GS (win32_shim_linux).
++#include "win32_shim_linux.hpp"
++using namespace vise::core::win32_shim;
++#define __readgsqword(offset) vise::core::win32_shim::readgsqword(offset)
++#define VISE_STORY_LIVE 1
++#else
++#define VISE_STORY_LIVE 0
+ #endif
+ 
+ namespace vise::core {
+@@ -32,7 +42,7 @@ using namespace std::chrono_literals;
+ 
+ constexpr auto teardown = 30s;
+ constexpr auto request_timeout = 5s;
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+ constexpr auto jump_timeout = 5min;
+ constexpr auto auto_refresh_interval = 500ms;
+ constexpr auto jump_latch_grace = 250ms;
+@@ -346,8 +356,8 @@ struct VmFunction {
+     uintptr_t program;
+ };
+ 
+-using ScriptCall = void (*)(uintptr_t, VmFunction*, uint32_t, const uint64_t*, uint64_t*, uint32_t);
+-using NewObject = void (*)(uintptr_t*, uintptr_t);
++using ScriptCall = void (VISE_GAME_ABI*)(uintptr_t, VmFunction*, uint32_t, const uint64_t*, uint64_t*, uint32_t);
++using NewObject = void (VISE_GAME_ABI*)(uintptr_t*, uintptr_t);
+ 
+ struct VmCall {
+     uintptr_t image;
+@@ -378,7 +388,7 @@ struct VmCall {
+ 
+ } // namespace
+ 
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+ struct StoryFlow::Tick {
+     StoryFlow& flow;
+     uintptr_t thread;
+@@ -401,7 +411,7 @@ struct StoryFlow::ToggleCall {
+ void StoryFlow::resolve(void* user)
+ {
+     auto& flow = *static_cast<StoryFlow*>(user);
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+     const auto resolve_rip = [&](uintptr_t address, std::size_t operand) {
+         return address + operand + sizeof(int32_t) + read<int32_t>(address + operand);
+     };
+@@ -515,7 +525,7 @@ void StoryFlow::schedule_auto_refresh(Clock::time_point now) noexcept
+ 
+ void StoryFlow::clear_jump_tracking() noexcept
+ {
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+     jump_task_ = 0;
+     jump_initial_context_ = 0;
+     jump_initial_active_count_ = 0;
+@@ -729,7 +739,7 @@ vise_status_t VISE_CALL StoryFlow::pass_node_native(void* user, NativeCallContex
+ 
+ void StoryFlow::tick(uintptr_t thread) noexcept
+ {
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+     if (!pending_.load(std::memory_order_acquire) || !thread)
+         return;
+     std::unique_lock lock(mutex_, std::try_to_lock);
+@@ -769,7 +779,7 @@ void StoryFlow::tick(uintptr_t thread) noexcept
+ 
+ void StoryFlow::run_on_story_thread(void* user)
+ {
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+     auto& tick = *static_cast<Tick*>(user);
+     auto& flow = tick.flow;
+     if (!readable(tick.thread, 0x98u) || read<uint8_t>(tick.thread + 0x10u) != 1u)
+@@ -1364,7 +1374,7 @@ void StoryFlow::run_on_story_thread(void* user)
+ 
+ bool StoryFlow::set_running_sync(uintptr_t thread, bool run) noexcept
+ {
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+     if (!jump_supported_ || vm_faulted_ || !thread)
+         return false;
+     std::unique_lock lock(mutex_, std::try_to_lock);
+@@ -1404,7 +1414,7 @@ bool StoryFlow::set_running_sync(uintptr_t thread, bool run) noexcept
+ 
+ void StoryFlow::toggle_on_story_thread(void* user)
+ {
+-#if defined(_WIN32)
++#if VISE_STORY_LIVE
+     auto& toggle = *static_cast<ToggleCall*>(user);
+     auto& flow = toggle.flow;
+     if (!readable(toggle.thread, 0x98u) || read<uint8_t>(toggle.thread + 0x10u) != 1u)
+diff --git a/core/src/subtitle.cpp b/core/src/subtitle.cpp
+index a524447..01124c0 100644
+--- a/core/src/subtitle.cpp
++++ b/core/src/subtitle.cpp
+@@ -247,7 +247,7 @@ void turn_off(SubtitleNative& native,
+ }
+ 
+ struct GetDataCall {
+-    void* (*fn)() = nullptr;
++    void* (VISE_GAME_ABI* fn)() = nullptr;
+     void* subtitle_data = nullptr;
+ };
+ 
+@@ -258,7 +258,7 @@ void get_data_thunk(void* user)
+ }
+ 
+ struct AddCall {
+-    uint32_t (*fn)(void*, uint32_t, const char*) = nullptr;
++    uint32_t (VISE_GAME_ABI* fn)(void*, uint32_t, const char*) = nullptr;
+     void* subtitle_data = nullptr;
+     uint32_t duration_ms = 0u;
+     const char* text = nullptr;
+@@ -272,7 +272,7 @@ void add_thunk(void* user)
+ }
+ 
+ struct RemoveCall {
+-    void (*fn)(void*, uint32_t*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*, uint32_t*) = nullptr;
+     void* subtitle_data = nullptr;
+     uint32_t handle = 0u;
+ };
+@@ -436,17 +436,17 @@ const char* resolve_subtitle(uintptr_t image_base, uint32_t image_size, Subtitle
+         return "subtitle code bytes differ from 1.0.2.1";
+ 
+     SubtitleGame game{};
+-    game.get_data = reinterpret_cast<void* (*)()>(image_base + subtitle_get_data_rva);
+-    game.add = reinterpret_cast<uint32_t (*)(void*, uint32_t, const char*)>(image_base +
++    game.get_data = reinterpret_cast<void* (VISE_GAME_ABI*)()>(image_base + subtitle_get_data_rva);
++    game.add = reinterpret_cast<uint32_t (VISE_GAME_ABI*)(void*, uint32_t, const char*)>(image_base +
+                                                                             subtitle_add_rva);
+-    game.remove = reinterpret_cast<void (*)(void*, uint32_t*)>(image_base + subtitle_remove_rva);
++    game.remove = reinterpret_cast<void (VISE_GAME_ABI*)(void*, uint32_t*)>(image_base + subtitle_remove_rva);
+ 
+     if (in_bounds(subtitle_add_speaker_rva, subtitle_add_speaker_prologue.size())) {
+         SpeakerCheck speaker{
+             reinterpret_cast<const uint8_t*>(image_base + subtitle_add_speaker_rva), false};
+         if (!invoke_guarded(speaker_check_thunk, &speaker).faulted && speaker.matched) {
+             game.add_speaker =
+-                reinterpret_cast<uint32_t (*)(void*, uint32_t, const char*, uint32_t, uint32_t)>(
++                reinterpret_cast<uint32_t (VISE_GAME_ABI*)(void*, uint32_t, const char*, uint32_t, uint32_t)>(
+                     image_base + subtitle_add_speaker_rva);
+         }
+     }
+diff --git a/core/src/text_labels.cpp b/core/src/text_labels.cpp
+index 70c5957..d846f10 100644
+--- a/core/src/text_labels.cpp
++++ b/core/src/text_labels.cpp
+@@ -119,7 +119,7 @@ char* allocate_store(std::size_t capacity) noexcept
+ }
+ 
+ struct LockCall {
+-    void (*fn)(void*) = nullptr;
++    void (VISE_GAME_ABI* fn)(void*) = nullptr;
+     void* lock = nullptr;
+ };
+ 
+@@ -353,10 +353,10 @@ bool resolve_text_labels(const TextLabelsHook& hook, uint64_t image_base, uint32
+     };
+     TextLabelsGame game{};
+     game.text_lock = at(hook.text_lock);
+-    game.lock = reinterpret_cast<void (*)(void*)>(at(hook.lock));
+-    game.unlock = reinterpret_cast<void (*)(void*)>(at(hook.unlock));
++    game.lock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.lock));
++    game.unlock = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.unlock));
+     game.find_entry =
+-        reinterpret_cast<TextEntry* (*)(uint64_t*, uint32_t, bool, void*)>(at(hook.find_entry));
++        reinterpret_cast<TextEntry* (VISE_GAME_ABI*)(uint64_t*, uint32_t, bool, void*)>(at(hook.find_entry));
+     game.get_words = at(hook.get_words);
+     out = game;
+     return true;
+diff --git a/core/src/text_messages.cpp b/core/src/text_messages.cpp
+index b6bea63..e032bf6 100644
+--- a/core/src/text_messages.cpp
++++ b/core/src/text_messages.cpp
+@@ -1828,12 +1828,12 @@ bool resolve_text_messages(const TextMessagesHook& hook, uint64_t image_base, ui
+     game.young_base = static_cast<const uint64_t*>(at(hook.young_base));
+     game.card_table = static_cast<uint8_t* const*>(at(hook.card_table));
+     game.heaps = static_cast<void* const*>(at(hook.heaps));
+-    game.enter_heap = reinterpret_cast<void* (*)(void*, int32_t)>(at(hook.enter_heap));
+-    game.leave_heap = reinterpret_cast<void (*)(void*)>(at(hook.leave_heap));
+-    game.new_array = reinterpret_cast<void* (*)(uint32_t, uint32_t, void*)>(at(hook.new_array));
+-    game.lock_heap = reinterpret_cast<void (*)()>(at(hook.lock_heap));
+-    game.unlock_heap = reinterpret_cast<void (*)()>(at(hook.unlock_heap));
+-    game.new_object = reinterpret_cast<void (*)(void*, void*)>(at(hook.new_object));
++    game.enter_heap = reinterpret_cast<void* (VISE_GAME_ABI*)(void*, int32_t)>(at(hook.enter_heap));
++    game.leave_heap = reinterpret_cast<void (VISE_GAME_ABI*)(void*)>(at(hook.leave_heap));
++    game.new_array = reinterpret_cast<void* (VISE_GAME_ABI*)(uint32_t, uint32_t, void*)>(at(hook.new_array));
++    game.lock_heap = reinterpret_cast<void (VISE_GAME_ABI*)()>(at(hook.lock_heap));
++    game.unlock_heap = reinterpret_cast<void (VISE_GAME_ABI*)()>(at(hook.unlock_heap));
++    game.new_object = reinterpret_cast<void (VISE_GAME_ABI*)(void*, void*)>(at(hook.new_object));
+     out = game;
+     return true;
+ }
+diff --git a/core/src/vehicle_create.cpp b/core/src/vehicle_create.cpp
+index ec33d74..4fab3a3 100644
+--- a/core/src/vehicle_create.cpp
++++ b/core/src/vehicle_create.cpp
+@@ -9,7 +9,7 @@ namespace vise::core {
+ namespace {
+ 
+ struct SubmitCall {
+-    uint32_t (*fn)(VehicleCreateRequest*, const void*, int32_t*) = nullptr;
++    uint32_t (VISE_GAME_ABI* fn)(VehicleCreateRequest*, const void*, int32_t*) = nullptr;
+     VehicleCreateRequest* request = nullptr;
+     uint32_t id = vehicle_create_no_request;
+     int32_t status = 0;
+@@ -54,7 +54,7 @@ bool resolve_vehicle_create(const VehicleCreateHook& hook, uint64_t image_base,
+     if (address > std::numeric_limits<uintptr_t>::max())
+         return false;
+     VehicleCreateGame game{};
+-    game.submit = reinterpret_cast<uint32_t (*)(VehicleCreateRequest*, const void*, int32_t*)>(
++    game.submit = reinterpret_cast<uint32_t (VISE_GAME_ABI*)(VehicleCreateRequest*, const void*, int32_t*)>(
+         static_cast<uintptr_t>(address));
+     out = game;
+     return true;
+diff --git a/core/src/vehicle_labels.inc b/core/src/vehicle_labels.inc
+index 6142758..ac9b0e4 100644
+--- a/core/src/vehicle_labels.inc
++++ b/core/src/vehicle_labels.inc
+@@ -14,7 +14,7 @@ struct Dictionary {
+     std::vector<Row> rows;
+ };
+ static Dictionary* active = nullptr;
+-static Entry* resolve(uint64_t* selector, uint32_t key, bool hashed, void* context) {
++static Entry* VISE_GAME_ABI resolve(uint64_t* selector, uint32_t key, bool hashed, void* context) {
+     if (active == nullptr) return nullptr;
+     auto& d = *active;
+     auto original = reinterpret_cast<Lookup>(d.original.load(std::memory_order_acquire));
+@@ -55,7 +55,7 @@ static void start(vise::core::TextLabelsNative& state) {
+     constexpr uint8_t ctor[] = {
+         0x48, 0x89, 0xc8, 0x48, 0x8d, 0x15, 0xd6, 0xad, 0xbb, 0x00, 0x48, 0x89, 0x10,
+         0x48, 0xc7, 0x40, 0x08, 0, 0, 0, 0, 0xc3};
+-    auto construct = reinterpret_cast<Entry* (*)(Entry*)>(base + 0x5946c40u);
++    auto construct = reinterpret_cast<Entry* (VISE_GAME_ABI *)(Entry*)>(base + 0x5946c40u);
+     if (std::memcmp(reinterpret_cast<void*>(construct), ctor, sizeof ctor) != 0) return;
+     std::ifstream input{std::filesystem::path(file), std::ios::binary};
+     auto d = std::make_unique<Dictionary>();
+diff --git a/core/src/win32_shim_linux.cpp b/core/src/win32_shim_linux.cpp
+new file mode 100644
+index 0000000..0f46192
+--- /dev/null
++++ b/core/src/win32_shim_linux.cpp
+@@ -0,0 +1,321 @@
++#include <cstdlib>
++#include <cstring>
++#include "win32_shim_linux.hpp"
++
++#if defined(__linux__) && defined(__x86_64__)
++
++#include <asm/prctl.h>
++#include <sys/mman.h>
++#include <sys/auxv.h>
++#include <sys/syscall.h>
++#include <sys/uio.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <chrono>
++#include <cstdio>
++#include <mutex>
++#include <thread>
++#include <vector>
++
++namespace vise::core::win32_shim {
++namespace {
++
++struct Mapping {
++    uintptr_t lo;
++    uintptr_t hi;
++    DWORD protect;
++};
++
++DWORD protect_of(const char* perms) noexcept
++{
++    const bool r = perms[0] == 'r';
++    const bool w = perms[1] == 'w';
++    const bool x = perms[2] == 'x';
++    if (x)
++        return w ? PAGE_EXECUTE_READWRITE : (r ? PAGE_EXECUTE_READ : PAGE_EXECUTE);
++    if (w)
++        return PAGE_READWRITE;
++    return r ? PAGE_READONLY : PAGE_NOACCESS;
++}
++
++struct Snapshot {
++    std::mutex mutex;
++    std::vector<Mapping> maps;
++    std::chrono::steady_clock::time_point taken{};
++};
++
++Snapshot& snapshot() noexcept
++{
++    static Snapshot s;
++    return s;
++}
++
++// Under the snapshot's mutex.
++bool refresh(Snapshot& s) noexcept
++{
++    std::FILE* f = std::fopen("/proc/self/maps", "re");
++    if (f == nullptr)
++        return false;
++    try {
++        s.maps.clear();
++        char line[512];
++        while (std::fgets(line, sizeof(line), f) != nullptr) {
++            unsigned long long lo = 0u;
++            unsigned long long hi = 0u;
++            char perms[5] = {};
++            if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3)
++                continue;
++            s.maps.push_back({static_cast<uintptr_t>(lo), static_cast<uintptr_t>(hi), protect_of(perms)});
++        }
++    } catch (...) {
++        s.maps.clear();
++        std::fclose(f);
++        return false;
++    }
++    std::fclose(f);
++    s.taken = std::chrono::steady_clock::now();
++    return true;
++}
++
++bool readable(DWORD protect) noexcept
++{
++    return (protect & (PAGE_READONLY | PAGE_READWRITE | PAGE_WRITECOPY | PAGE_EXECUTE_READ |
++                       PAGE_EXECUTE_READWRITE | PAGE_EXECUTE_WRITECOPY)) != 0u;
++}
++
++bool probe_byte(uintptr_t address) noexcept
++{
++    uint8_t byte = 0u;
++    const iovec local{&byte, 1u};
++    const iovec remote{reinterpret_cast<void*>(address), 1u};
++    return ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0) == 1;
++}
++
++// The answer for `address` from the snapshot: true when it lies in a mapping.
++bool answer(const std::vector<Mapping>& maps, uintptr_t address, MEMORY_BASIC_INFORMATION& out) noexcept
++{
++    const auto it = std::upper_bound(maps.begin(), maps.end(), address,
++                                     [](uintptr_t a, const Mapping& m) { return a < m.lo; });
++    if (it != maps.begin()) {
++        const Mapping& m = *(it - 1);
++        if (address < m.hi) {
++            out.BaseAddress = reinterpret_cast<void*>(address & ~uintptr_t{0xFFFu});
++            out.AllocationBase = reinterpret_cast<void*>(m.lo);
++            out.AllocationProtect = m.protect;
++            out.RegionSize = m.hi - reinterpret_cast<uintptr_t>(out.BaseAddress);
++            out.State = MEM_COMMIT;
++            out.Protect = m.protect;
++            out.Type = MEM_PRIVATE;
++            return true;
++        }
++    }
++    const uintptr_t gap_lo = it != maps.begin() ? (it - 1)->hi : 0u;
++    const uintptr_t gap_hi = it != maps.end() ? it->lo : uintptr_t{0x7FFFFFFFF000u};
++    out.BaseAddress = reinterpret_cast<void*>(gap_lo);
++    out.AllocationBase = nullptr;
++    out.AllocationProtect = 0u;
++    out.RegionSize = gap_hi > gap_lo ? gap_hi - gap_lo : 0x1000u;
++    out.State = MEM_FREE;
++    out.Protect = PAGE_NOACCESS;
++    out.Type = 0u;
++    return false;
++}
++
++} // namespace
++
++SIZE_T VirtualQuery(const void* address, MEMORY_BASIC_INFORMATION* info, SIZE_T size) noexcept
++{
++    if (info == nullptr || size < sizeof(MEMORY_BASIC_INFORMATION))
++        return 0u;
++    const auto at = reinterpret_cast<uintptr_t>(address);
++    Snapshot& s = snapshot();
++    std::lock_guard<std::mutex> lock(s.mutex);
++    const auto now = std::chrono::steady_clock::now();
++    if ((s.maps.empty() || now - s.taken > std::chrono::milliseconds(250)) && !refresh(s))
++        return 0u;
++    MEMORY_BASIC_INFORMATION out{};
++    bool mapped = answer(s.maps, at, out);
++    // In a gap, or readable but gone: the maps may have changed since the snapshot.
++    const bool stale = !mapped || (readable(out.Protect) && !probe_byte(at));
++    if (stale && now - s.taken > std::chrono::milliseconds(2)) {
++        if (!refresh(s))
++            return 0u;
++        mapped = answer(s.maps, at, out);
++    }
++    if (mapped && readable(out.Protect) && !probe_byte(at)) {
++        out.State = MEM_RESERVE;
++        out.Protect = PAGE_NOACCESS;
++    }
++    *info = out;
++    return sizeof(MEMORY_BASIC_INFORMATION);
++}
++
++BOOL ReadProcessMemory(HANDLE, const void* source, void* out, SIZE_T size, SIZE_T* copied) noexcept
++{
++    if (copied != nullptr)
++        *copied = 0u;
++    if (source == nullptr || out == nullptr || size == 0u)
++        return 0;
++    const iovec local{out, size};
++    const iovec remote{const_cast<void*>(source), size};
++    const ssize_t n = ::process_vm_readv(::getpid(), &local, 1, &remote, 1, 0);
++    if (n < 0)
++        return 0;
++    if (copied != nullptr)
++        *copied = static_cast<SIZE_T>(n);
++    return static_cast<SIZE_T>(n) == size ? 1 : 0;
++}
++
++BOOL VirtualProtect(void* address, SIZE_T size, DWORD protect, DWORD* old_protect) noexcept
++{
++    if (address == nullptr || size == 0u)
++        return 0;
++    MEMORY_BASIC_INFORMATION info{};
++    if (VirtualQuery(address, &info, sizeof(info)) == 0 || info.State != MEM_COMMIT)
++        return 0;
++    if (old_protect != nullptr)
++        *old_protect = info.Protect;
++    int prot = PROT_NONE;
++    switch (protect & 0xFFu) {
++    case PAGE_READONLY: prot = PROT_READ; break;
++    case PAGE_READWRITE:
++    case PAGE_WRITECOPY: prot = PROT_READ | PROT_WRITE; break;
++    case PAGE_EXECUTE: prot = PROT_EXEC; break;
++    case PAGE_EXECUTE_READ: prot = PROT_READ | PROT_EXEC; break;
++    case PAGE_EXECUTE_READWRITE:
++    case PAGE_EXECUTE_WRITECOPY: prot = PROT_READ | PROT_WRITE | PROT_EXEC; break;
++    default: prot = PROT_NONE; break;
++    }
++    const uintptr_t page = 4096u;
++    const auto lo = reinterpret_cast<uintptr_t>(address) & ~(page - 1u);
++    const auto hi = (reinterpret_cast<uintptr_t>(address) + size + page - 1u) & ~(page - 1u);
++    if (::mprotect(reinterpret_cast<void*>(lo), hi - lo, prot) != 0)
++        return 0;
++    // The next query must see the change.
++    {
++        Snapshot& s = snapshot();
++        std::lock_guard<std::mutex> lock(s.mutex);
++        s.taken = {};
++    }
++    return 1;
++}
++
++uint64_t GetTickCount64() noexcept
++{
++    return static_cast<uint64_t>(std::chrono::duration_cast<std::chrono::milliseconds>(
++                                     std::chrono::steady_clock::now().time_since_epoch())
++                                     .count());
++}
++
++DWORD GetCurrentThreadId() noexcept
++{
++    return static_cast<DWORD>(::syscall(SYS_gettid));
++}
++
++void Sleep(DWORD milliseconds) noexcept
++{
++    std::this_thread::sleep_for(std::chrono::milliseconds(milliseconds));
++}
++
++uint64_t title_teb() noexcept
++{
++    static const bool fsgsbase = (::getauxval(AT_HWCAP2) & 2u) != 0u;
++    uint64_t base = 0u;
++    if (fsgsbase) {
++        __asm__ volatile("rdgsbase %0" : "=r"(base));
++        return base;
++    }
++    unsigned long value = 0u;
++    if (::syscall(SYS_arch_prctl, ARCH_GET_GS, &value) != 0)
++        return 0u;
++    return static_cast<uint64_t>(value);
++}
++
++uint64_t readgsqword(uint32_t offset) noexcept
++{
++    const uint64_t teb = title_teb();
++    if (teb < 0x10000u)
++        return 0u;
++    uint64_t value = 0u;
++    SIZE_T copied = 0u;
++    if (!ReadProcessMemory(nullptr, reinterpret_cast<const void*>(teb + offset), &value,
++                           sizeof(value), &copied))
++        return 0u;
++    return value;
++}
++
++namespace text {
++
++int MultiByteToWideChar(unsigned code_page, DWORD flags, const char* in, int in_len, wchar_t* out,
++                        int out_len) noexcept
++{
++    if (code_page != CP_UTF8 || (flags & ~MB_ERR_INVALID_CHARS) != 0u || in == nullptr || in_len < 0)
++        return 0;
++    const auto* p = reinterpret_cast<const unsigned char*>(in);
++    const auto* end = p + in_len;
++    int count = 0;
++    while (p < end) {
++        uint32_t c = *p++;
++        int more = 0;
++        uint32_t min = 0u;
++        if (c < 0x80u) {
++        } else if ((c & 0xE0u) == 0xC0u) {
++            c &= 0x1Fu, more = 1, min = 0x80u;
++        } else if ((c & 0xF0u) == 0xE0u) {
++            c &= 0x0Fu, more = 2, min = 0x800u;
++        } else if ((c & 0xF8u) == 0xF0u) {
++            c &= 0x07u, more = 3, min = 0x10000u;
++        } else {
++            return 0;
++        }
++        if (end - p < more)
++            return 0;
++        for (int i = 0; i < more; ++i) {
++            if ((p[i] & 0xC0u) != 0x80u)
++                return 0;
++            c = (c << 6) | (p[i] & 0x3Fu);
++        }
++        p += more;
++        if (c < min || c > 0x10FFFFu || (c >= 0xD800u && c <= 0xDFFFu))
++            return 0;
++        if (out != nullptr) {
++            if (count >= out_len)
++                return 0;
++            out[count] = static_cast<wchar_t>(c);
++        }
++        ++count;
++    }
++    return count;
++}
++
++DWORD GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size) noexcept
++{
++    char narrow[256];
++    std::size_t n = 0u;
++    for (; name != nullptr && name[n] != L'\0'; ++n) {
++        if (n + 1u >= sizeof(narrow) || name[n] <= 0 || name[n] > 0x7F)
++            return 0u;
++        narrow[n] = static_cast<char>(name[n]);
++    }
++    narrow[n] = '\0';
++    const char* value = std::getenv(narrow);
++    if (value == nullptr)
++        return 0u;
++    const int len = static_cast<int>(std::strlen(value));
++    const int wide = len == 0 ? 0 : MultiByteToWideChar(CP_UTF8, 0u, value, len, nullptr, 0);
++    if (len != 0 && wide == 0)
++        return 0u; // not UTF-8: as if unset
++    if (buffer == nullptr || size <= static_cast<DWORD>(wide))
++        return static_cast<DWORD>(wide) + 1u;
++    if (wide != 0)
++        (void)MultiByteToWideChar(CP_UTF8, 0u, value, len, buffer, wide);
++    buffer[wide] = L'\0';
++    return static_cast<DWORD>(wide);
++}
++
++} // namespace text
++
++} // namespace vise::core::win32_shim
++
++#endif
+diff --git a/core/src/win32_shim_linux.hpp b/core/src/win32_shim_linux.hpp
+new file mode 100644
+index 0000000..4cea836
+--- /dev/null
++++ b/core/src/win32_shim_linux.hpp
+@@ -0,0 +1,247 @@
++#pragma once
++
++// The few Windows calls and types the core (core_dll.cpp) and its feature code use, for the
++// Linux core: the title is a Windows image run natively by a loader, so its PE headers and
++// .pdata are in memory as on Windows, and memory questions are answered from /proc/self/maps.
++// Only what those files need; nothing here is a general Win32 layer.
++
++#if defined(__linux__) && defined(__x86_64__)
++
++#include <cstddef>
++#include <cstdint>
++
++namespace vise::core::win32_shim {
++
++using DWORD = uint32_t;
++using WORD = uint16_t;
++using LONG = int32_t;
++using ULONGLONG = uint64_t;
++using SIZE_T = std::size_t;
++using BOOL = int;
++using HANDLE = void*;
++using HMODULE = void*;
++
++inline constexpr BOOL FALSE = 0;
++inline constexpr BOOL TRUE = 1;
++inline constexpr DWORD MAX_PATH = 260u;
++inline constexpr DWORD ERROR_BAD_EXE_FORMAT = 193u;
++
++inline constexpr DWORD PAGE_NOACCESS = 0x01u;
++inline constexpr DWORD PAGE_READONLY = 0x02u;
++inline constexpr DWORD PAGE_READWRITE = 0x04u;
++inline constexpr DWORD PAGE_WRITECOPY = 0x08u;
++inline constexpr DWORD PAGE_EXECUTE = 0x10u;
++inline constexpr DWORD PAGE_EXECUTE_READ = 0x20u;
++inline constexpr DWORD PAGE_EXECUTE_READWRITE = 0x40u;
++inline constexpr DWORD PAGE_EXECUTE_WRITECOPY = 0x80u;
++inline constexpr DWORD PAGE_GUARD = 0x100u;
++inline constexpr DWORD MEM_COMMIT = 0x1000u;
++inline constexpr DWORD MEM_RESERVE = 0x2000u;
++inline constexpr DWORD MEM_FREE = 0x10000u;
++inline constexpr DWORD MEM_PRIVATE = 0x20000u;
++
++struct MEMORY_BASIC_INFORMATION {
++    void* BaseAddress;
++    void* AllocationBase;
++    DWORD AllocationProtect;
++    SIZE_T RegionSize;
++    DWORD State;
++    DWORD Protect;
++    DWORD Type;
++};
++
++// The mapping that holds `address` (State MEM_COMMIT, Protect from its permissions, a mapping
++// without any as PAGE_NOACCESS), or the gap around it (MEM_FREE). AllocationBase is the
++// mapping's start. From a snapshot of /proc/self/maps, read again when an address falls in a
++// gap or the snapshot is older than a quarter second; a readable answer is confirmed by
++// reading a byte there, so an unmapped page is never reported readable. 0 when the maps can't
++// be read.
++SIZE_T VirtualQuery(const void* address, MEMORY_BASIC_INFORMATION* info, SIZE_T size) noexcept;
++
++inline HANDLE GetCurrentProcess() noexcept
++{
++    return nullptr;
++}
++
++// Reads this process's memory without faulting (process_vm_readv).
++BOOL ReadProcessMemory(HANDLE process, const void* source, void* out, SIZE_T size,
++                       SIZE_T* copied) noexcept;
++
++DWORD GetCurrentThreadId() noexcept;
++void Sleep(DWORD milliseconds) noexcept;
++
++// mprotect over the pages of [address, address + size), the old protection from the maps.
++BOOL VirtualProtect(void* address, SIZE_T size, DWORD protect, DWORD* old_protect) noexcept;
++uint64_t GetTickCount64() noexcept;
++
++inline void* InterlockedExchangePointer(void** target, void* value) noexcept
++{
++    return __atomic_exchange_n(target, value, __ATOMIC_SEQ_CST);
++}
++
++// The TEB nativ64 gives each title thread (GS's base); 0 on threads without one.
++uint64_t title_teb() noexcept;
++// GS-relative read, as __readgsqword: 0 when this thread has no TEB.
++uint64_t readgsqword(uint32_t offset) noexcept;
++
++#pragma pack(push, 4)
++struct IMAGE_DOS_HEADER {
++    WORD e_magic;
++    WORD e_cblp;
++    WORD e_cp;
++    WORD e_crlc;
++    WORD e_cparhdr;
++    WORD e_minalloc;
++    WORD e_maxalloc;
++    WORD e_ss;
++    WORD e_sp;
++    WORD e_csum;
++    WORD e_ip;
++    WORD e_cs;
++    WORD e_lfarlc;
++    WORD e_ovno;
++    WORD e_res[4];
++    WORD e_oemid;
++    WORD e_oeminfo;
++    WORD e_res2[10];
++    LONG e_lfanew;
++};
++#pragma pack(pop)
++static_assert(sizeof(IMAGE_DOS_HEADER) == 64u);
++
++struct IMAGE_FILE_HEADER {
++    WORD Machine;
++    WORD NumberOfSections;
++    DWORD TimeDateStamp;
++    DWORD PointerToSymbolTable;
++    DWORD NumberOfSymbols;
++    WORD SizeOfOptionalHeader;
++    WORD Characteristics;
++};
++static_assert(sizeof(IMAGE_FILE_HEADER) == 20u);
++
++struct IMAGE_DATA_DIRECTORY {
++    DWORD VirtualAddress;
++    DWORD Size;
++};
++
++inline constexpr DWORD IMAGE_NUMBEROF_DIRECTORY_ENTRIES = 16u;
++
++struct IMAGE_OPTIONAL_HEADER64 {
++    WORD Magic;
++    uint8_t MajorLinkerVersion;
++    uint8_t MinorLinkerVersion;
++    DWORD SizeOfCode;
++    DWORD SizeOfInitializedData;
++    DWORD SizeOfUninitializedData;
++    DWORD AddressOfEntryPoint;
++    DWORD BaseOfCode;
++    ULONGLONG ImageBase;
++    DWORD SectionAlignment;
++    DWORD FileAlignment;
++    WORD MajorOperatingSystemVersion;
++    WORD MinorOperatingSystemVersion;
++    WORD MajorImageVersion;
++    WORD MinorImageVersion;
++    WORD MajorSubsystemVersion;
++    WORD MinorSubsystemVersion;
++    DWORD Win32VersionValue;
++    DWORD SizeOfImage;
++    DWORD SizeOfHeaders;
++    DWORD CheckSum;
++    WORD Subsystem;
++    WORD DllCharacteristics;
++    ULONGLONG SizeOfStackReserve;
++    ULONGLONG SizeOfStackCommit;
++    ULONGLONG SizeOfHeapReserve;
++    ULONGLONG SizeOfHeapCommit;
++    DWORD LoaderFlags;
++    DWORD NumberOfRvaAndSizes;
++    IMAGE_DATA_DIRECTORY DataDirectory[IMAGE_NUMBEROF_DIRECTORY_ENTRIES];
++};
++static_assert(sizeof(IMAGE_OPTIONAL_HEADER64) == 240u);
++
++struct IMAGE_NT_HEADERS64 {
++    DWORD Signature;
++    IMAGE_FILE_HEADER FileHeader;
++    IMAGE_OPTIONAL_HEADER64 OptionalHeader;
++};
++static_assert(sizeof(IMAGE_NT_HEADERS64) == 264u);
++
++struct IMAGE_RUNTIME_FUNCTION_ENTRY {
++    DWORD BeginAddress;
++    DWORD EndAddress;
++    union {
++        DWORD UnwindInfoAddress;
++        DWORD UnwindData;
++    };
++};
++static_assert(sizeof(IMAGE_RUNTIME_FUNCTION_ENTRY) == 12u);
++
++struct IMAGE_IMPORT_DESCRIPTOR {
++    union {
++        DWORD Characteristics;
++        DWORD OriginalFirstThunk;
++    };
++    DWORD TimeDateStamp;
++    DWORD ForwarderChain;
++    DWORD Name;
++    DWORD FirstThunk;
++};
++static_assert(sizeof(IMAGE_IMPORT_DESCRIPTOR) == 20u);
++
++struct IMAGE_THUNK_DATA64 {
++    union {
++        ULONGLONG ForwarderString;
++        ULONGLONG Function;
++        ULONGLONG Ordinal;
++        ULONGLONG AddressOfData;
++    } u1;
++};
++
++struct IMAGE_IMPORT_BY_NAME {
++    WORD Hint;
++    char Name[1];
++};
++
++struct GUID {
++    uint32_t Data1;
++    uint16_t Data2;
++    uint16_t Data3;
++    uint8_t Data4[8];
++};
++
++inline constexpr ULONGLONG IMAGE_ORDINAL_FLAG64 = 0x8000000000000000ull;
++inline constexpr bool IMAGE_SNAP_BY_ORDINAL64(ULONGLONG ordinal) noexcept
++{
++    return (ordinal & IMAGE_ORDINAL_FLAG64) != 0u;
++}
++inline constexpr DWORD IMAGE_DIRECTORY_ENTRY_IMPORT = 1u;
++inline constexpr WORD IMAGE_DOS_SIGNATURE = 0x5A4Du;
++inline constexpr DWORD IMAGE_NT_SIGNATURE = 0x00004550u;
++inline constexpr WORD IMAGE_NT_OPTIONAL_HDR64_MAGIC = 0x20Bu;
++inline constexpr DWORD IMAGE_DIRECTORY_ENTRY_EXCEPTION = 3u;
++
++// Text and environment calls for the core's own files (core_dll.cpp and what it includes). In a
++// namespace of their own: vise-menu answers the same calls through its platform header.
++namespace text {
++
++inline constexpr unsigned CP_UTF8 = 65001u;
++inline constexpr DWORD MB_ERR_INVALID_CHARS = 0x08u;
++
++// UTF-8 to wide characters (UTF-32 on Linux) as Windows converts it: CP_UTF8 only. The count of
++// wide characters written, or needed when `out` is null; 0 for an invalid sequence with
++// MB_ERR_INVALID_CHARS (any other flags: 0 as well, as nothing else is needed), or a short `out`.
++int MultiByteToWideChar(unsigned code_page, DWORD flags, const char* in, int in_len, wchar_t* out,
++                        int out_len) noexcept;
++
++// The environment variable `name` (ASCII) as wide characters. Windows' contract: 0 when unset;
++// with room in `buffer` (`size` characters, the terminator included) the length written without
++// it; else the size needed with it.
++DWORD GetEnvironmentVariableW(const wchar_t* name, wchar_t* buffer, DWORD size) noexcept;
++
++} // namespace text
++
++} // namespace vise::core::win32_shim
++
++#endif
+diff --git a/core/tests/bank_balance_tests.cpp b/core/tests/bank_balance_tests.cpp
+index 980706e..9310343 100644
+--- a/core/tests/bank_balance_tests.cpp
++++ b/core/tests/bank_balance_tests.cpp
+@@ -30,7 +30,7 @@ struct FakeInventory {
+ 
+ FakeInventory inventory;
+ 
+-int64_t quantity_sum(void* inv, uint32_t item, uint32_t pathset)
++int64_t VISE_GAME_ABI quantity_sum(void* inv, uint32_t item, uint32_t pathset)
+ {
+     if (inv != &inventory || item != 0x7C407083u)
+         return -1;
+@@ -52,13 +52,13 @@ int64_t quantity_sum(void* inv, uint32_t item, uint32_t pathset)
+ int main()
+ {
+     CashNative native;
+-    native.game.local_inventory = []() -> void* { return inventory.ready ? &inventory : nullptr; };
++    native.game.local_inventory = []() VISE_GAME_ABI -> void* { return inventory.ready ? &inventory : nullptr; };
+     native.game.quantity_sum = &quantity_sum;
+-    native.game.get_cash_total = [] { return inventory.wallet; };
+-    native.game.get_bank_total = [] { return inventory.primary + inventory.secondary; };
+-    native.game.get_stash_total = [] { return int64_t{15}; };
+-    native.game.get_all_total = [] { return inventory.wallet + inventory.primary + inventory.secondary + 15; };
+-    native.game.hud_wallet_updated = [](int64_t total, int64_t cash, int64_t stash, int64_t bank) {
++    native.game.get_cash_total = []() VISE_GAME_ABI { return inventory.wallet; };
++    native.game.get_bank_total = []() VISE_GAME_ABI { return inventory.primary + inventory.secondary; };
++    native.game.get_stash_total = []() VISE_GAME_ABI { return int64_t{15}; };
++    native.game.get_all_total = []() VISE_GAME_ABI { return inventory.wallet + inventory.primary + inventory.secondary + 15; };
++    native.game.hud_wallet_updated = [](int64_t total, int64_t cash, int64_t stash, int64_t bank) VISE_GAME_ABI {
+         inventory.hud = {total, cash, stash, bank};
+         ++inventory.broadcasts;
+     };
+diff --git a/core/tests/clothing_inventory_tests.cpp b/core/tests/clothing_inventory_tests.cpp
+index 3ae6fad..c05f62e 100644
+--- a/core/tests/clothing_inventory_tests.cpp
++++ b/core/tests/clothing_inventory_tests.cpp
+@@ -188,17 +188,17 @@ struct TestHarness {
+ 
+ TestHarness g_harness{};
+ 
+-void* fake_local_inventory()
++void* VISE_GAME_ABI fake_local_inventory()
+ {
+     return &g_harness.local_inv;
+ }
+ 
+-void* fake_inventory_from_ecs(uint32_t ecs_id)
++void* VISE_GAME_ABI fake_inventory_from_ecs(uint32_t ecs_id)
+ {
+     return ecs_id == 42u ? &g_harness.other_ped_inv : nullptr;
+ }
+ 
+-void* fake_ped_from_handle(const uint64_t* handle)
++void* VISE_GAME_ABI fake_ped_from_handle(const uint64_t* handle)
+ {
+     if (!handle)
+         return nullptr;
+@@ -209,7 +209,7 @@ void* fake_ped_from_handle(const uint64_t* handle)
+     return nullptr;
+ }
+ 
+-void* fake_inventory_by_id(void* mgr, uint32_t inv_id)
++void* VISE_GAME_ABI fake_inventory_by_id(void* mgr, uint32_t inv_id)
+ {
+     ++g_harness.inventory_by_id_calls;
+     g_harness.last_inv_id = inv_id;
+@@ -225,7 +225,7 @@ void* fake_inventory_by_id(void* mgr, uint32_t inv_id)
+ 
+ FakeInventoryItem g_created_stub{};
+ 
+-void* fake_create_inv_item(void* dst_inv, uint32_t item_hash, const void* parent_guid,
++void* VISE_GAME_ABI fake_create_inv_item(void* dst_inv, uint32_t item_hash, const void* parent_guid,
+                            uint32_t slot_hash)
+ {
+     ++g_harness.create_calls;
+@@ -241,7 +241,7 @@ void* fake_create_inv_item(void* dst_inv, uint32_t item_hash, const void* parent
+     return &g_created_stub;
+ }
+ 
+-void fake_enqueue_add_item(void*, uint32_t* out_err, void*, bool notify, uint32_t reason)
++void VISE_GAME_ABI fake_enqueue_add_item(void*, uint32_t* out_err, void*, bool notify, uint32_t reason)
+ {
+     ++g_harness.enqueue_calls;
+     g_harness.last_notify = notify;
+diff --git a/core/tests/item_give_tests.cpp b/core/tests/item_give_tests.cpp
+index ce47958..8eb52ab 100644
+--- a/core/tests/item_give_tests.cpp
++++ b/core/tests/item_give_tests.cpp
+@@ -58,7 +58,7 @@ uint32_t g_pin_handle_seq = 0u;
+ uint64_t g_pinned_task = 0u;
+ bool g_pin_write_handle = false;
+ 
+-void fake_pin_task(void* holder, void* task)
++void VISE_GAME_ABI fake_pin_task(void* holder, void* task)
+ {
+     ++g_pin_calls;
+     g_pinned_task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(task));
+@@ -66,7 +66,7 @@ void fake_pin_task(void* holder, void* task)
+         *static_cast<uint32_t*>(holder) = ++g_pin_handle_seq;
+ }
+ 
+-void fault_pin_task(void*, void*)
++void VISE_GAME_ABI fault_pin_task(void*, void*)
+ {
+     trigger_fault();
+ }
+@@ -76,13 +76,13 @@ uint32_t g_complete_handle = 0u;
+ uintptr_t g_collector_owner = 1u;
+ bool g_thread_is_ready = true;
+ 
+-void fake_unpin_task(void* holder, void*)
++void VISE_GAME_ABI fake_unpin_task(void* holder, void*)
+ {
+     if (*static_cast<uint32_t*>(holder) != 0u)
+         ++g_unpin_calls;
+ }
+ 
+-void fault_unpin_task(void*, void*)
++void VISE_GAME_ABI fault_unpin_task(void*, void*)
+ {
+     trigger_fault();
+ }
+diff --git a/core/tests/object_spawn_tests.cpp b/core/tests/object_spawn_tests.cpp
+index a2dad99..f5f5b24 100644
+--- a/core/tests/object_spawn_tests.cpp
++++ b/core/tests/object_spawn_tests.cpp
+@@ -40,14 +40,14 @@ void trigger_fault()
+ #endif
+ }
+ 
+-void fake_request_model(Ctx* ctx)
++void VISE_GAME_ABI fake_request_model(Ctx* ctx)
+ {
+     ++g_request_calls;
+     g_request_model = ctx->args[0];
+     ctx->result[0] = 0u;
+ }
+ 
+-void fake_create_object(Ctx* ctx)
++void VISE_GAME_ABI fake_create_object(Ctx* ctx)
+ {
+     ++g_create_calls;
+     for (int i = 0; i < 11; ++i)
+@@ -55,7 +55,7 @@ void fake_create_object(Ctx* ctx)
+     ctx->result[0] = g_create_result;
+ }
+ 
+-void fault_handler(Ctx*)
++void VISE_GAME_ABI fault_handler(Ctx*)
+ {
+     trigger_fault();
+ }
+@@ -66,7 +66,7 @@ uint64_t g_pinned_task = 0u;
+ void* g_pin_holder = nullptr;
+ bool g_pin_write_handle = false;
+ 
+-void fake_pin_task(void* holder, void* task)
++void VISE_GAME_ABI fake_pin_task(void* holder, void* task)
+ {
+     ++g_pin_calls;
+     g_pin_holder = holder;
+@@ -75,7 +75,7 @@ void fake_pin_task(void* holder, void* task)
+         *static_cast<uint32_t*>(holder) = ++g_pin_handle_seq;
+ }
+ 
+-void fault_pin_task(void*, void*)
++void VISE_GAME_ABI fault_pin_task(void*, void*)
+ {
+     trigger_fault();
+ }
+@@ -85,13 +85,13 @@ uint32_t g_complete_handle = 0u;
+ uintptr_t g_collector_owner = 1u;
+ bool g_thread_is_ready = true;
+ 
+-void fake_unpin_task(void* holder, void*)
++void VISE_GAME_ABI fake_unpin_task(void* holder, void*)
+ {
+     if (*static_cast<uint32_t*>(holder) != 0u)
+         ++g_unpin_calls;
+ }
+ 
+-void fault_unpin_task(void*, void*)
++void VISE_GAME_ABI fault_unpin_task(void*, void*)
+ {
+     trigger_fault();
+ }
+diff --git a/core/tests/ped_spawn_tests.cpp b/core/tests/ped_spawn_tests.cpp
+index ea40105..8807344 100644
+--- a/core/tests/ped_spawn_tests.cpp
++++ b/core/tests/ped_spawn_tests.cpp
+@@ -26,14 +26,14 @@ int g_create_calls = 0;
+ uint64_t g_create_args[13]{};
+ uint64_t g_create_result = 0x1234u;
+ 
+-void fake_request_model(Ctx* ctx)
++void VISE_GAME_ABI fake_request_model(Ctx* ctx)
+ {
+     ++g_request_calls;
+     g_request_model = ctx->args[0];
+     ctx->result[0] = 0u;
+ }
+ 
+-void fake_create_ped(Ctx* ctx)
++void VISE_GAME_ABI fake_create_ped(Ctx* ctx)
+ {
+     ++g_create_calls;
+     for (int i = 0; i < 13; ++i)
+@@ -41,7 +41,7 @@ void fake_create_ped(Ctx* ctx)
+     ctx->result[0] = g_create_result;
+ }
+ 
+-void fault_handler(Ctx*)
++void VISE_GAME_ABI fault_handler(Ctx*)
+ {
+     const volatile uintptr_t addr = 0x40u;
+     *reinterpret_cast<volatile int*>(addr) = 1;
+@@ -51,14 +51,14 @@ int g_pin_calls = 0;
+ uint64_t g_pinned_task = 0u;
+ void* g_pin_holder = nullptr;
+ 
+-void fake_pin_task(void* holder, void* task)
++void VISE_GAME_ABI fake_pin_task(void* holder, void* task)
+ {
+     ++g_pin_calls;
+     g_pin_holder = holder;
+     g_pinned_task = static_cast<uint64_t>(reinterpret_cast<uintptr_t>(task));
+ }
+ 
+-void fault_pin_task(void*, void*)
++void VISE_GAME_ABI fault_pin_task(void*, void*)
+ {
+     const volatile uintptr_t addr = 0x40u;
+     *reinterpret_cast<volatile int*>(addr) = 1;
+diff --git a/core/tests/subtitle_tests.cpp b/core/tests/subtitle_tests.cpp
+index 05c1d34..cf1998e 100644
+--- a/core/tests/subtitle_tests.cpp
++++ b/core/tests/subtitle_tests.cpp
+@@ -36,12 +36,12 @@ std::string g_fault_step;
+ const void* g_fault_target = nullptr;
+ int g_fault_count = 0;
+ 
+-void* fake_get_data()
++void* VISE_GAME_ABI fake_get_data()
+ {
+     return g_fake_sd;
+ }
+ 
+-uint32_t fake_add(void* sd, uint32_t duration_ms, const char* utf8_text)
++uint32_t VISE_GAME_ABI fake_add(void* sd, uint32_t duration_ms, const char* utf8_text)
+ {
+     if (!sd || sd != g_fake_sd || !utf8_text)
+         return 0u;
+@@ -52,7 +52,7 @@ uint32_t fake_add(void* sd, uint32_t duration_ms, const char* utf8_text)
+     return ++fake->next_handle;
+ }
+ 
+-void fake_remove(void* sd, uint32_t* handle_ptr)
++void VISE_GAME_ABI fake_remove(void* sd, uint32_t* handle_ptr)
+ {
+     if (!sd || sd != g_fake_sd || !handle_ptr || *handle_ptr == 0u)
+         return;
+@@ -72,19 +72,19 @@ void trigger_fault()
+ #endif
+ }
+ 
+-void* faulting_get_data()
++void* VISE_GAME_ABI faulting_get_data()
+ {
+     trigger_fault();
+     return nullptr;
+ }
+ 
+-uint32_t faulting_add(void*, uint32_t, const char*)
++uint32_t VISE_GAME_ABI faulting_add(void*, uint32_t, const char*)
+ {
+     trigger_fault();
+     return 0u;
+ }
+ 
+-void faulting_remove(void*, uint32_t*)
++void VISE_GAME_ABI faulting_remove(void*, uint32_t*)
+ {
+     trigger_fault();
+ }
+diff --git a/hosts/test-host/CMakeLists.txt b/hosts/test-host/CMakeLists.txt
+index 3b41556..b7a1781 100644
+--- a/hosts/test-host/CMakeLists.txt
++++ b/hosts/test-host/CMakeLists.txt
+@@ -240,6 +240,7 @@ if(BUILD_TESTING)
+     set_tests_properties(vise.offline.core.cash PROPERTIES TIMEOUT 15)
+     add_executable(vise_save_blob_tests save_blob_tests.cpp)
+     target_link_libraries(vise_save_blob_tests PRIVATE vise::offline_core)
++    target_include_directories(vise_save_blob_tests PRIVATE "${PROJECT_SOURCE_DIR}/core/src")
+     vise_offline_warnings(vise_save_blob_tests)
+     add_test(NAME vise.offline.core.save_blob COMMAND vise_save_blob_tests)
+     set_tests_properties(vise.offline.core.save_blob PROPERTIES TIMEOUT 15)
+diff --git a/hosts/test-host/cash_tests.cpp b/hosts/test-host/cash_tests.cpp
+index a9e87bf..6180a74 100644
+--- a/hosts/test-host/cash_tests.cpp
++++ b/hosts/test-host/cash_tests.cpp
+@@ -47,12 +47,12 @@ struct Fake {
+ 
+ Fake g;
+ 
+-void* fake_inventory()
++void* VISE_GAME_ABI fake_inventory()
+ {
+     return g.has_inventory ? &g.inventory : nullptr;
+ }
+ 
+-const void* fake_definition(uint32_t pathset)
++const void* VISE_GAME_ABI fake_definition(uint32_t pathset)
+ {
+     if (pathset == wallet)
+         return &g.wallet_def;
+@@ -62,7 +62,7 @@ const void* fake_definition(uint32_t pathset)
+ }
+ 
+ // The context's first field is where the first matching item goes.
+-void fake_for_each(void* inventory, const void* definition, void* context)
++void VISE_GAME_ABI fake_for_each(void* inventory, const void* definition, void* context)
+ {
+     if (inventory != &g.inventory)
+         return;
+@@ -78,7 +78,7 @@ void fake_for_each(void* inventory, const void* definition, void* context)
+         *out = &g.bank_item;
+ }
+ 
+-int64_t fake_quantity_sum(void* inventory, uint32_t item, uint32_t pathset)
++int64_t VISE_GAME_ABI fake_quantity_sum(void* inventory, uint32_t item, uint32_t pathset)
+ {
+     if (inventory != &g.inventory || item != currency_cash)
+         return 0;
+@@ -202,7 +202,7 @@ bool test_missing_bucket_or_inventory()
+ // The game drops the wallet's CURRENCY_CASH item at $0 (issue #257): a read
+ // or a take must report $0 so the menu's transfer can plan into the wallet,
+ // while an add without the credit transaction still reports failure.
+-void empty_wallet_for_each(void* inventory, const void* definition, void* context)
++void VISE_GAME_ABI empty_wallet_for_each(void* inventory, const void* definition, void* context)
+ {
+     if (definition == &g.wallet_def)
+         return;
+@@ -291,18 +291,18 @@ struct MultiStackFixture {
+ 
+ MultiStackFixture g_ms;
+ 
+-void* ms_item_lookup(const void* list, uint16_t count, uint32_t name, uint32_t)
++void* VISE_GAME_ABI ms_item_lookup(const void* list, uint16_t count, uint32_t name, uint32_t)
+ {
+     if (name != currency_cash || count == 0u)
+         return nullptr;
+     return const_cast<void*>(list);
+ }
+ 
+-void ms_for_each(void*, const void* def, void* context)
++void VISE_GAME_ABI ms_for_each(void*, const void* def, void* context)
+ {
+     if (def != &g.bank_def)
+         return;
+-    using InvokeFn = uint32_t (*)(void*, const void*, uint32_t);
++    using InvokeFn = uint32_t (VISE_GAME_ABI*)(void*, const void*, uint32_t);
+     InvokeFn invoke = nullptr;
+     std::memcpy(&invoke, static_cast<const uint8_t*>(context) + 0x50u, sizeof(invoke));
+     if (!invoke)
+@@ -311,7 +311,7 @@ void ms_for_each(void*, const void* def, void* context)
+     (void)invoke(context, &g_ms.elem2, 2u);
+ }
+ 
+-void ms_pay_credit(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amount,
++void VISE_GAME_ABI ms_pay_credit(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amount,
+                    uint32_t, const uint8_t*)
+ {
+     if (query != 0x123456u || item != currency_cash)
+@@ -321,9 +321,9 @@ void ms_pay_credit(uint64_t query, uint32_t* tx_id, uint32_t item, int64_t amoun
+     *tx_id = 42u;
+ }
+ 
+-int64_t ms_zero() { return 0; }
+-int64_t ms_cash() { return g_ms.pay_amount; }
+-void ms_hud(int64_t, int64_t cash, int64_t, int64_t)
++int64_t VISE_GAME_ABI ms_zero() { return 0; }
++int64_t VISE_GAME_ABI ms_cash() { return g_ms.pay_amount; }
++void VISE_GAME_ABI ms_hud(int64_t, int64_t cash, int64_t, int64_t)
+ {
+     ++g_ms.hud_calls;
+     g_ms.hud_cash = cash;
+@@ -355,7 +355,7 @@ bool test_multistack_bank_and_empty_wallet_credit()
+     // Empty ($0) wallet with 0 stacks falls back to pay_credit and broadcasts native HUD update.
+     const uint64_t fake_query = 0x123456u;
+     std::memcpy(g_ms.fake_inv + 0x198u, &fake_query, sizeof(fake_query));
+-    native.game.local_inventory = []() -> void* { return g_ms.fake_inv; };
++    native.game.local_inventory = []() VISE_GAME_ABI -> void* { return g_ms.fake_inv; };
+     native.game.pay_credit = &ms_pay_credit;
+     native.game.no_transaction_id = &g_ms.no_tx;
+     native.game.get_cash_total = &ms_cash;
+diff --git a/hosts/test-host/hud_hint_tests.cpp b/hosts/test-host/hud_hint_tests.cpp
+index fb2a023..637ec69 100644
+--- a/hosts/test-host/hud_hint_tests.cpp
++++ b/hosts/test-host/hud_hint_tests.cpp
+@@ -55,32 +55,32 @@ std::size_t offset_in_message(const void* p)
+     return static_cast<std::size_t>(static_cast<const uint8_t*>(p) - g_fake.message.data());
+ }
+ 
+-void fake_lock(void* lock)
++void VISE_GAME_ABI fake_lock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "lock" : "lock?");
+     ++g_fake.lock_depth;
+ }
+ 
+-void fake_unlock(void* lock)
++void VISE_GAME_ABI fake_unlock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "unlock" : "unlock?");
+     --g_fake.lock_depth;
+ }
+ 
+-void* fake_manager()
++void* VISE_GAME_ABI fake_manager()
+ {
+     g_fake.calls.push_back("manager");
+     return g_fake.no_manager ? nullptr : &g_fake.manager_object;
+ }
+ 
+-void* fake_allocate(uint64_t size)
++void* VISE_GAME_ABI fake_allocate(uint64_t size)
+ {
+     g_fake.calls.push_back("allocate " + std::to_string(size));
+     g_fake.message.fill(0xCC);
+     return g_fake.message.data();
+ }
+ 
+-void* fake_base_init(void* message, uint32_t type, void* source_ref, void* source)
++void* VISE_GAME_ABI fake_base_init(void* message, uint32_t type, void* source_ref, void* source)
+ {
+     g_fake.calls.push_back("base_init");
+     // As the game: reads *source_ref, and with no source leaves its fields 0.
+@@ -95,14 +95,14 @@ void* fake_base_init(void* message, uint32_t type, void* source_ref, void* sourc
+     return message;
+ }
+ 
+-void* fake_part_init(void* part)
++void* VISE_GAME_ABI fake_part_init(void* part)
+ {
+     g_fake.part_offsets.push_back(offset_in_message(part));
+     std::memset(part, 0, 0x10);
+     return part;
+ }
+ 
+-void fake_set_string(void* field, const char* text)
++void VISE_GAME_ABI fake_set_string(void* field, const char* text)
+ {
+     const std::size_t offset = offset_in_message(field);
+     g_fake.calls.push_back("set_string " + std::to_string(offset));
+@@ -117,7 +117,7 @@ void fake_set_string(void* field, const char* text)
+     std::memcpy(field, &copy, sizeof(copy));
+ }
+ 
+-uint32_t fake_post(void* manager, uint32_t type, void* message)
++uint32_t VISE_GAME_ABI fake_post(void* manager, uint32_t type, void* message)
+ {
+     g_fake.calls.push_back("post");
+     g_fake.posted_manager = manager;
+diff --git a/hosts/test-host/interaction_text_tests.cpp b/hosts/test-host/interaction_text_tests.cpp
+index 5223e19..3862f4e 100644
+--- a/hosts/test-host/interaction_text_tests.cpp
++++ b/hosts/test-host/interaction_text_tests.cpp
+@@ -34,19 +34,19 @@ struct Fake {
+ 
+ Fake g_fake;
+ 
+-void fake_lock(void* lock)
++void VISE_GAME_ABI fake_lock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "lock" : "lock?");
+     ++g_fake.lock_depth;
+ }
+ 
+-void fake_unlock(void* lock)
++void VISE_GAME_ABI fake_unlock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "unlock" : "unlock?");
+     --g_fake.lock_depth;
+ }
+ 
+-void fake_set_text(int32_t id, const char* text)
++void VISE_GAME_ABI fake_set_text(int32_t id, const char* text)
+ {
+     g_fake.calls.push_back("set_text");
+     g_fake.id = id;
+diff --git a/hosts/test-host/model_outfits_tests.cpp b/hosts/test-host/model_outfits_tests.cpp
+index 15d344e..5e9b47e 100644
+--- a/hosts/test-host/model_outfits_tests.cpp
++++ b/hosts/test-host/model_outfits_tests.cpp
+@@ -87,7 +87,7 @@ bool all_zero(const void* bytes, std::size_t size)
+     return true;
+ }
+ 
+-const void* fake_outfits(uint64_t model)
++const void* VISE_GAME_ABI fake_outfits(uint64_t model)
+ {
+     ++g_fake.list_calls;
+     g_fake.list_model = model;
+@@ -101,7 +101,7 @@ const void* fake_outfits(uint64_t model)
+     return g_fake.model_known ? &g_fake.list : nullptr;
+ }
+ 
+-void* fake_outfit_id(void* out, uint64_t model, uint32_t outfit)
++void* VISE_GAME_ABI fake_outfit_id(void* out, uint64_t model, uint32_t outfit)
+ {
+     ++g_fake.id_calls;
+     g_fake.id_model = model;
+@@ -118,7 +118,7 @@ void* fake_outfit_id(void* out, uint64_t model, uint32_t outfit)
+     return out;
+ }
+ 
+-void fake_request(void* out, const void* id, uint8_t owner, const void* context,
++void VISE_GAME_ABI fake_request(void* out, const void* id, uint8_t owner, const void* context,
+                   const void* on_loaded, const void* on_failed)
+ {
+     ++g_fake.request_calls;
+diff --git a/hosts/test-host/objective_text_tests.cpp b/hosts/test-host/objective_text_tests.cpp
+index 43ad8e1..ea8ed4a 100644
+--- a/hosts/test-host/objective_text_tests.cpp
++++ b/hosts/test-host/objective_text_tests.cpp
+@@ -34,19 +34,19 @@ struct Fake {
+ 
+ Fake g_fake;
+ 
+-void fake_lock(void* lock)
++void VISE_GAME_ABI fake_lock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "lock" : "lock?");
+     ++g_fake.lock_depth;
+ }
+ 
+-void fake_unlock(void* lock)
++void VISE_GAME_ABI fake_unlock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "unlock" : "unlock?");
+     --g_fake.lock_depth;
+ }
+ 
+-void* fake_manager()
++void* VISE_GAME_ABI fake_manager()
+ {
+     return g_fake.has_manager ? g_fake.manager.data() : nullptr;
+ }
+@@ -63,7 +63,7 @@ void copy_into_slot(void* manager, const char* text)
+     slot_of(manager)[length] = '\0';
+ }
+ 
+-void fake_set_text(void* manager, const char* text)
++void VISE_GAME_ABI fake_set_text(void* manager, const char* text)
+ {
+     g_fake.calls.push_back(manager == g_fake.manager.data() ? "set_text" : "set_text?");
+     if (g_fake.fault_in_set_text) {
+@@ -75,13 +75,13 @@ void fake_set_text(void* manager, const char* text)
+     copy_into_slot(manager, text);
+ }
+ 
+-void fake_print(void* manager, int32_t ms)
++void VISE_GAME_ABI fake_print(void* manager, int32_t ms)
+ {
+     g_fake.calls.push_back(manager == g_fake.manager.data() ? "print" : "print?");
+     g_fake.printed_ms = ms;
+ }
+ 
+-void fake_clear(void* manager)
++void VISE_GAME_ABI fake_clear(void* manager)
+ {
+     g_fake.calls.push_back(manager == g_fake.manager.data() ? "clear" : "clear?");
+     slot_of(manager)[0] = '\0';
+diff --git a/hosts/test-host/outfit_collections_tests.cpp b/hosts/test-host/outfit_collections_tests.cpp
+index 065fa12..ddb51bb 100644
+--- a/hosts/test-host/outfit_collections_tests.cpp
++++ b/hosts/test-host/outfit_collections_tests.cpp
+@@ -49,7 +49,7 @@ bool all_zero(const void* bytes)
+     return true;
+ }
+ 
+-bool fake_request(uint32_t collection, uint8_t owner, const void* on_loaded, const void* on_failed)
++bool VISE_GAME_ABI fake_request(uint32_t collection, uint8_t owner, const void* on_loaded, const void* on_failed)
+ {
+     ++g_fake.calls;
+     g_fake.collection = collection;
+diff --git a/hosts/test-host/outfit_items_tests.cpp b/hosts/test-host/outfit_items_tests.cpp
+index 8a830d1..4dc6fd8 100644
+--- a/hosts/test-host/outfit_items_tests.cpp
++++ b/hosts/test-host/outfit_items_tests.cpp
+@@ -70,7 +70,7 @@ void set_count(uint32_t count)
+     std::memcpy(g_fake.record.bytes + outfit_record_count_offset, &count, sizeof(count));
+ }
+ 
+-void fake_enter(void* lock)
++void VISE_GAME_ABI fake_enter(void* lock)
+ {
+     if (lock == &g_fake.lock_object) {
+         ++g_fake.enters;
+@@ -78,7 +78,7 @@ void fake_enter(void* lock)
+     }
+ }
+ 
+-void fake_leave(void* lock)
++void VISE_GAME_ABI fake_leave(void* lock)
+ {
+     if (lock == &g_fake.lock_object) {
+         ++g_fake.leaves;
+@@ -86,7 +86,7 @@ void fake_leave(void* lock)
+     }
+ }
+ 
+-const void* fake_record(uint32_t collection)
++const void* VISE_GAME_ABI fake_record(uint32_t collection)
+ {
+     ++g_fake.lookups;
+     g_fake.looked_up = collection;
+diff --git a/hosts/test-host/ped_holder_tests.cpp b/hosts/test-host/ped_holder_tests.cpp
+index fa77b21..668e92e 100644
+--- a/hosts/test-host/ped_holder_tests.cpp
++++ b/hosts/test-host/ped_holder_tests.cpp
+@@ -9,23 +9,23 @@ uint32_t complete = 0u;
+ uintptr_t owner = 1u;
+ bool ready = true;
+ 
+-void handler(PedSpawnCall* call)
++void VISE_GAME_ABI handler(PedSpawnCall* call)
+ {
+     call->result[0] = 0x123456u;
+ }
+ 
+-void pin(void* holder, void*)
++void VISE_GAME_ABI pin(void* holder, void*)
+ {
+     *static_cast<uint32_t*>(holder) = ++pins;
+ }
+ 
+-void release(void* holder, void*)
++void VISE_GAME_ABI release(void* holder, void*)
+ {
+     if (*static_cast<uint32_t*>(holder))
+         ++releases;
+ }
+ 
+-void release_faults(void*, void*)
++void VISE_GAME_ABI release_faults(void*, void*)
+ {
+ #if defined(_WIN32)
+     volatile std::uintptr_t fault_addr = 0x1000u;
+diff --git a/hosts/test-host/save_blob_tests.cpp b/hosts/test-host/save_blob_tests.cpp
+index 8a27d33..b70a9ca 100644
+--- a/hosts/test-host/save_blob_tests.cpp
++++ b/hosts/test-host/save_blob_tests.cpp
+@@ -19,6 +19,16 @@
+ 
+ #  include <atomic>
+ #  include <thread>
++#  define VISE_SAVE_BLOB_TEST_LIVE 1
++#elif defined(__linux__) && defined(__x86_64__)
++#  include "win32_shim_linux.hpp"
++#  include <atomic>
++#  include <thread>
++using namespace vise::core::win32_shim;
++#  define __stdcall __attribute__((ms_abi))
++#  define VISE_SAVE_BLOB_TEST_LIVE 1
++#else
++#  define VISE_SAVE_BLOB_TEST_LIVE 0
+ #endif
+ 
+ using namespace vise::core;
+@@ -374,7 +384,7 @@ bool test_not_installed()
+     return true;
+ }
+ 
+-#ifdef _WIN32
++#if VISE_SAVE_BLOB_TEST_LIVE
+ 
+ // A title image with one import descriptor: LoadLibraryExA and GetProcAddress.
+ // Until `bind` runs the two slots hold what an unbound import holds, the
+@@ -508,7 +518,7 @@ int main()
+         {"late_read_during_read", test_late_read_during_read},
+         {"late_read_set_first", test_late_read_set_first},
+         {"not_installed", test_not_installed},
+-#ifdef _WIN32
++#if VISE_SAVE_BLOB_TEST_LIVE
+         {"unbound_imports", test_unbound_imports},
+ #endif
+     };
+diff --git a/hosts/test-host/spawn_intercept_tests.cpp b/hosts/test-host/spawn_intercept_tests.cpp
+index 9f47606..0ebaa7b 100644
+--- a/hosts/test-host/spawn_intercept_tests.cpp
++++ b/hosts/test-host/spawn_intercept_tests.cpp
+@@ -550,13 +550,13 @@ uint64_t g_fake_req_model = 0u;
+ uint64_t g_fake_ped_model = 0u;
+ int g_fake_ped_calls = 0;
+ 
+-void fake_request_model(vise::core::PedSpawnCall* ctx)
++void VISE_GAME_ABI fake_request_model(vise::core::PedSpawnCall* ctx)
+ {
+     if (ctx && ctx->args && ctx->arg_count >= 1)
+         g_fake_req_model = ctx->args[0];
+ }
+ 
+-void fake_create_ped(vise::core::PedSpawnCall* ctx)
++void VISE_GAME_ABI fake_create_ped(vise::core::PedSpawnCall* ctx)
+ {
+     ++g_fake_ped_calls;
+     if (ctx && ctx->args && ctx->arg_count >= 1)
+@@ -568,7 +568,7 @@ void fake_create_ped(vise::core::PedSpawnCall* ctx)
+ uint64_t g_fake_veh_model = 0u;
+ int g_fake_veh_calls = 0;
+ 
+-uint32_t fake_vehicle_submit(vise::core::VehicleCreateRequest* req, const void*, int32_t* status)
++uint32_t VISE_GAME_ABI fake_vehicle_submit(vise::core::VehicleCreateRequest* req, const void*, int32_t* status)
+ {
+     ++g_fake_veh_calls;
+     if (req)
+diff --git a/hosts/test-host/text_labels_tests.cpp b/hosts/test-host/text_labels_tests.cpp
+index 1c36426..12cad55 100644
+--- a/hosts/test-host/text_labels_tests.cpp
++++ b/hosts/test-host/text_labels_tests.cpp
+@@ -88,19 +88,19 @@ std::string words_of(uint32_t label)
+     return entry ? std::string(entry->words) : std::string("<none>");
+ }
+ 
+-void fake_lock(void* lock)
++void VISE_GAME_ABI fake_lock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "lock" : "lock?");
+     ++g_fake.lock_depth;
+ }
+ 
+-void fake_unlock(void* lock)
++void VISE_GAME_ABI fake_unlock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "unlock" : "unlock?");
+     --g_fake.lock_depth;
+ }
+ 
+-TextEntry* fake_find_entry(uint64_t* selector, uint32_t label, bool is_hash, void* unused)
++TextEntry* VISE_GAME_ABI fake_find_entry(uint64_t* selector, uint32_t label, bool is_hash, void* unused)
+ {
+     g_fake.calls.push_back(is_hash && !unused ? "find" : "find?");
+     g_fake.last_selector = *selector;
+diff --git a/hosts/test-host/text_messages_tests.cpp b/hosts/test-host/text_messages_tests.cpp
+index 6e7e029..4111cdb 100644
+--- a/hosts/test-host/text_messages_tests.cpp
++++ b/hosts/test-host/text_messages_tests.cpp
+@@ -744,7 +744,7 @@ uint8_t card_at_unlock(uint64_t slot)
+     return index < g.cards_at_unlock.size() ? g.cards_at_unlock[index] : uint8_t{0};
+ }
+ 
+-void* fake_enter_heap(void* scope, int32_t heap)
++void* VISE_GAME_ABI fake_enter_heap(void* scope, int32_t heap)
+ {
+     g.calls.push_back("enter:" + std::to_string(heap));
+     const int32_t saved[2] = {g.current_heap, -1};
+@@ -753,7 +753,7 @@ void* fake_enter_heap(void* scope, int32_t heap)
+     return scope;
+ }
+ 
+-void fake_leave_heap(void* scope)
++void VISE_GAME_ABI fake_leave_heap(void* scope)
+ {
+     int32_t saved[2] = {};
+     std::memcpy(saved, scope, sizeof(saved));
+@@ -762,7 +762,7 @@ void fake_leave_heap(void* scope)
+     g.current_heap = saved[0];
+ }
+ 
+-void fake_lock_heap()
++void VISE_GAME_ABI fake_lock_heap()
+ {
+     g.calls.push_back("lock@" + std::to_string(g.current_heap));
+     if (g.fault_in_lock) {
+@@ -775,7 +775,7 @@ void fake_lock_heap()
+     ++g.lock_depth;
+ }
+ 
+-void fake_unlock_heap()
++void VISE_GAME_ABI fake_unlock_heap()
+ {
+     g.calls.push_back("unlock@" + std::to_string(g.current_heap));
+     g.at_unlock = messages_of(lucia);
+@@ -784,7 +784,7 @@ void fake_unlock_heap()
+     --g.lock_depth;
+ }
+ 
+-void* fake_new_array(uint32_t length, uint32_t capacity, void* element_class)
++void* VISE_GAME_ABI fake_new_array(uint32_t length, uint32_t capacity, void* element_class)
+ {
+     std::string call = "new_array:" + std::to_string(length) + "@" + std::to_string(g.current_heap);
+     const bool hashes = element_class == &hash_items_class;
+@@ -832,7 +832,7 @@ void* fake_new_array(uint32_t length, uint32_t capacity, void* element_class)
+ 
+ // Like the game's: the object goes into `*out`. Its fields are not cleared,
+ // so what the native does not write itself shows.
+-void fake_new_object(void* out, void* object_class)
++void VISE_GAME_ABI fake_new_object(void* out, void* object_class)
+ {
+     const auto* made = static_cast<const FakeClass*>(object_class);
+     const char* name = made == &list_class        ? "list"
+@@ -2413,7 +2413,7 @@ uint64_t find_entry_for_test(uint64_t entries, uint32_t key)
+ }
+ 
+ uint64_t g_aliased_phone_items = 0u;
+-void* fake_new_array_aliasing_phone(uint32_t length, uint32_t capacity, void* element_class)
++void* VISE_GAME_ABI fake_new_array_aliasing_phone(uint32_t length, uint32_t capacity, void* element_class)
+ {
+     if (element_class == &hash_items_class && length == 4u && g_aliased_phone_items != 0u) {
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(g_aliased_phone_items));
+diff --git a/hosts/test-host/vehicle_create_tests.cpp b/hosts/test-host/vehicle_create_tests.cpp
+index e600a09..9a13ba6 100644
+--- a/hosts/test-host/vehicle_create_tests.cpp
++++ b/hosts/test-host/vehicle_create_tests.cpp
+@@ -39,7 +39,7 @@ struct Fake {
+ 
+ Fake g_fake;
+ 
+-uint32_t fake_submit(VehicleCreateRequest* request, const void* callbacks, int32_t* status)
++uint32_t VISE_GAME_ABI fake_submit(VehicleCreateRequest* request, const void* callbacks, int32_t* status)
+ {
+     ++g_fake.calls;
+     g_fake.request_aligned = (reinterpret_cast<uintptr_t>(request) % 16u) == 0u;

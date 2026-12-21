@@ -1,0 +1,125 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint w[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutU32Buf {
+    uint w[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Buf {
+    float f[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutF32Buf {
+    float f[];
+};
+
+// mode_flags:
+//   bit 0..3: mode (0 = RAGE meshlet IB ifmt=53 -> uint32[3*prim], 1 = RAGE quantized VB vfmt=16 -> float3[vert])
+//   bit 4:    flip_winding (swap v0/v2 for mode 0; matches XboxBvhBuilder stride bit 15)
+layout(push_constant, scalar) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint count;
+    uint mode_flags;
+} pc;
+
+uint load_u16(U32Buf b, uint idx_u16) {
+    uint word = b.w[idx_u16 >> 1u];
+    return ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xffffu);
+}
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.count)
+        return;
+
+    uint mode = pc.mode_flags & 0xfu;
+    if (mode == 0u) {
+        // RAGE meshlet index buffer (DXGI_FORMAT_R16_TYPELESS = 53, verified in 26711.dis +027c..+0460):
+        //   +0x00: uint32 num_clusters (& 0x1ffff)
+        //   +0x04: uint32 num_prims
+        //   +0x08: uint32 reserved
+        //   +0x0c: cluster table (16 bytes each: w0, w1, w2, w3; vert_base = ((w0 << 2) & 0x10000) | (w1 & 0xffff))
+        //   +tri_tbl: uint32[num_prims] (bits 0..6: i0, 7..13: i1, 14..20: i2, 21..31: cluster_idx)
+        //   +vert_tbl: uint16[] vertex indices
+        U32Buf src = U32Buf(pc.src_addr);
+        OutU32Buf dst = OutU32Buf(pc.dst_addr);
+        uint num_clusters = src.w[0] & 0x1ffffu;
+        uint num_prims = src.w[1];
+        if (num_clusters == 0u || i >= num_prims) {
+            dst.w[i * 3u + 0u] = 0u;
+            dst.w[i * 3u + 1u] = 0u;
+            dst.w[i * 3u + 2u] = 0u;
+            return;
+        }
+        uint tri_tbl_u32 = 3u + (num_clusters << 2u);
+        uint tri_word = src.w[tri_tbl_u32 + i];
+        uint cluster_idx = (tri_word >> 21u) & 0x7ffu;
+        if (cluster_idx >= num_clusters) {
+            dst.w[i * 3u + 0u] = 0u;
+            dst.w[i * 3u + 1u] = 0u;
+            dst.w[i * 3u + 2u] = 0u;
+            return;
+        }
+        uint c_off = 3u + (cluster_idx << 2u);
+        uint c0 = src.w[c_off];
+        uint c1 = src.w[c_off + 1u];
+        uint vert_base = ((c0 << 2u) & 0x10000u) | (c1 & 0xffffu);
+        uint vert_tbl_u16 = (tri_tbl_u32 + num_prims) << 1u;
+
+        uint v0 = load_u16(src, vert_tbl_u16 + vert_base + (tri_word & 0x7fu));
+        uint v1 = load_u16(src, vert_tbl_u16 + vert_base + ((tri_word >> 7u) & 0x7fu));
+        uint v2 = load_u16(src, vert_tbl_u16 + vert_base + ((tri_word >> 14u) & 0x7fu));
+        if ((pc.mode_flags & 0x10u) != 0u) {
+            uint tmp = v0;
+            v0 = v2;
+            v2 = tmp;
+        }
+        dst.w[i * 3u + 0u] = v0;
+        dst.w[i * 3u + 1u] = v1;
+        dst.w[i * 3u + 2u] = v2;
+    } else if (mode == 1u) {
+        // RAGE 24-24-16 quantized vertex position (DXGI_FORMAT 16 hijacked, verified in 26711.dis +0870..+0910):
+        //   32-byte header at src_addr - 32:
+        //     +0x00: float3 origin (p0, p1, p2)
+        //     +0x0c: uint32 axis_rot (0 -> (p2,p1,p0), 1 -> (p1,p2,p0), 2 -> (p0,p1,p2))
+        //     +0x10: float3 scale  (s0, s1, s2)
+        //   8-byte vertex at src_addr + 8*i: (w0, w1)
+        //     q0 = w0 >> 8 (24-bit), q1 = ((w1 & 0xffff) << 8) | (w0 & 0xff) (24-bit), q2 = w1 >> 16 (16-bit)
+        F32Buf hdr_f = F32Buf(pc.src_addr - 32ul);
+        U32Buf hdr_u = U32Buf(pc.src_addr - 32ul);
+        U32Buf src = U32Buf(pc.src_addr);
+        OutF32Buf dst = OutF32Buf(pc.dst_addr);
+
+        vec3 origin = vec3(hdr_f.f[0], hdr_f.f[1], hdr_f.f[2]);
+        uint axis_rot = hdr_u.w[3];
+        vec3 scale = vec3(hdr_f.f[4], hdr_f.f[5], hdr_f.f[6]);
+
+        uint w0 = src.w[i * 2u + 0u];
+        uint w1 = src.w[i * 2u + 1u];
+        uint q0 = w0 >> 8u;
+        uint q1 = ((w1 & 0xffffu) << 8u) | (w0 & 0xffu);
+        uint q2 = w1 >> 16u;
+
+        float p0 = fma(float(q0), scale.x, origin.x);
+        float p1 = fma(float(q1), scale.y, origin.y);
+        float p2 = fma(float(q2), scale.z, origin.z);
+
+        vec3 pos;
+        if (axis_rot == 0u)
+            pos = vec3(p2, p1, p0);
+        else if (axis_rot == 1u)
+            pos = vec3(p1, p2, p0);
+        else
+            pos = vec3(p0, p1, p2);
+
+        dst.f[i * 3u + 0u] = pos.x;
+        dst.f[i * 3u + 1u] = pos.y;
+        dst.f[i * 3u + 2u] = pos.z;
+    }
+}

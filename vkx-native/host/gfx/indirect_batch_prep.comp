@@ -1,0 +1,484 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_ARB_gpu_shader_int64 : require
+#extension GL_KHR_shader_subgroup_vote : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+// Builds packed batched-compute workgroup maps and indirect dispatch commands for one or more runs (`num_jobs`
+// workgroups along `gl_WorkGroupID.x`) of `count` (<= 256) ExecuteIndirect(Dispatch) calls on the GPU (same PSO or
+// multi-PSO uber-kernel family):
+//   - each workgroup `gl_WorkGroupID.x` loads its 64-byte `BatchPrepJob` from `pc.jobs_va[gl_WorkGroupID.x]`;
+//   - reads each instance's VkDispatchIndirectCommand {gx, gy, gz} from `job.arg_bds_va[i]`;
+//   - scales gx by `job.wave_groups` and updates InstanceRecord[i].num_wg in place at offset +80;
+//   - when `job.compact_mode == 1` (rt_resolve 1D QueueCounts compaction): unpacks each instance's per-instance Table 1
+//     offsets `(qc_off, qr_off, rc_off)` from `InstanceRecord::reserved[2]` (`inst.w[26]`, defaulting to
+//     `0x0e0 / 0x120 / 0x320` when a field is 0), reads ResolveConstants, QueueRows, and QueueCounts from
+//     `job.res_heap_va + inst.args[1]`, and compacts out dead (x, y) workgroups where `x * wave_size >= QueueCounts[row]`,
+//     prefix-summing active rows across all 256 lanes;
+//   - otherwise (or on safe fallback): computes the exclusive prefix sum of 3D workgroup counts (skipping zero-grid
+//     dispatches);
+//   - writes {emit_wg, 1, 1} (or {0, 0, 0} when emit_wg == 0) to `job.out_ind_va`;
+//   - populates `job.wg_map_va[0..emit_wg-1]` with 8-byte WgMapEntry {inst_idx | (x<<16), y | (z<<16)}.
+layout(local_size_x = 256, local_size_y = 1, local_size_z = 1) in;
+
+struct BatchPrepJob {
+    uint64_t arg_bds_va;   // +0:  uint64_t[count]: BDA of each instance's {gx, gy, gz}
+    uint64_t inst_va;      // +8:  InstanceRecord[count], 128B stride (+16 = args[12], +80 = num_wg[4], +104 = batched_flags)
+    uint64_t wg_map_va;    // +16: WgMapEntry[max_wg], 8B each
+    uint64_t out_ind_va;   // +24: VkDispatchIndirectCommand {emit_wg, 1, 1}
+    uint64_t res_heap_va;  // +32: Bound resource heap GPU BDA (for compact_mode == 1)
+    uint count;            // +40: 1..256
+    uint wave_groups;      // +44: >= 1
+    uint max_wg;           // +48: max emitted workgroups
+    uint compact_mode;     // +52: 0 = regular 3D (gx, gy, gz); 1 = rt_resolve 1D QueueCounts compaction; 2 = split geometry (3D + bases)
+    uint res_heap_bytes;   // +56: Resource heap byte length (bounds check for table1_off + max_end)
+    uint wave_size;        // +60: Workgroup wave width for QueueCounts compaction (32 for Wave32)
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer JobBuf {
+    BatchPrepJob jobs[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer ArgPtrs {
+    uint64_t va[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Src {
+    uint w[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Dst {
+    uint w[];
+};
+
+layout(push_constant, scalar) uniform Push {
+    uint64_t jobs_va;      // BatchPrepJob[num_jobs], 64B stride
+    uint num_jobs;         // >= 1 (dispatched as vkCmdDispatch(num_jobs, 1, 1))
+    uint _pad;
+} pc;
+
+const uint kMaxCompactRows = 2048u;
+const uint kDefaultQueueCountsOff = 0x0e0u;
+const uint kDefaultQueueRowsOff = 0x120u;
+const uint kDefaultResolveConstantsOff = 0x320u;
+
+shared uint s_gx[256];
+shared uint s_gy[256];
+shared uint s_gz[256];
+shared uint s_base[257];
+shared uint s_sub[64];      // <= 256 / 4 subgroups (8 on SM120 Wave32)
+shared uint s_sub_flag[64]; // per-subgroup boolean flag for fused scan256_with_flag
+shared uint s_scan_total;
+shared uint s_scan_flag;
+shared uint s_table1_off[256];
+shared uint s_inst_batch[256];
+shared uint s_rows_per_batch[256];
+shared uint s_qc_off[256];
+shared uint s_qr_off[256];
+shared uint s_row_base[kMaxCompactRows];
+shared uint s_row_meta[kMaxCompactRows];
+
+uint unpack_qc_off(uint bflags) {
+    const uint s = (bflags >> 8u) & 0xffu;
+    return (s != 0u) ? (s << 5u) : kDefaultQueueCountsOff;
+}
+
+uint unpack_qr_off(uint bflags) {
+    const uint s = (bflags >> 16u) & 0xffu;
+    return (s != 0u) ? (s << 5u) : kDefaultQueueRowsOff;
+}
+
+uint unpack_rc_off(uint bflags) {
+    const uint s = (bflags >> 24u) & 0xffu;
+    return (s != 0u) ? (s << 5u) : kDefaultResolveConstantsOff;
+}
+
+uint64_t vsharp_addr(uint w0, uint w1) {
+    // 48-bit sign-extended base address in GFX10.3 V# words 0..1.
+    const int hi_signed = (int(w1) << 16) >> 16;
+    return uint64_t(w0) | (uint64_t(int64_t(hi_signed)) << 32ul);
+}
+
+uint64_t vsharp_bytes(uint w1, uint w2, uint w3) {
+    if (w2 == 0u)
+        return 0ul;
+    const uint mode = (w3 >> 28u) & 3u;
+    if (mode == 2u)
+        return 0xfffffffffffffffful;
+    if (mode == 3u)
+        return uint64_t(w2);
+    const uint stride = (w1 >> 16u) & 0x3fffu;
+    return uint64_t(w2) * uint64_t(stride != 0u ? stride : 1u);
+}
+
+// 2-barrier subgroup inclusive prefix sum over 256 lanes. Returns this lane's inclusive sum and writes the total to
+// `out_total` on every lane without needing a 3rd barrier.
+uint scan256(uint v, uint tid, out uint out_total) {
+    const uint sub_inc = subgroupInclusiveAdd(v);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u)
+        s_sub[gl_SubgroupID] = sub_inc;
+    barrier();
+
+    if (gl_SubgroupID == 0u) {
+        const uint num_sub = gl_NumSubgroups;
+        if (num_sub <= gl_SubgroupSize) {
+            const uint sv = (gl_SubgroupInvocationID < num_sub) ? s_sub[gl_SubgroupInvocationID] : 0u;
+            const uint ex = subgroupExclusiveAdd(sv);
+            if (gl_SubgroupInvocationID < num_sub)
+                s_sub[gl_SubgroupInvocationID] = ex;
+            if (gl_SubgroupInvocationID == num_sub - 1u)
+                s_scan_total = ex + sv;
+        } else if (tid == 0u) {
+            uint acc = 0u;
+            for (uint s = 0u; s < num_sub; ++s) {
+                const uint sv = s_sub[s];
+                s_sub[s] = acc;
+                acc += sv;
+            }
+            s_scan_total = acc;
+        }
+    }
+    barrier();
+
+    out_total = s_scan_total;
+    return sub_inc + s_sub[gl_SubgroupID];
+}
+
+// 2-barrier subgroup inclusive prefix sum fused with a workgroup-wide OR of `flag`, avoiding an extra barrier before
+// compact-mode eligibility checks.
+uint scan256_with_flag(uint v, bool flag, uint tid, out uint out_total, out bool out_any_flag) {
+    const uint sub_inc = subgroupInclusiveAdd(v);
+    const bool sub_any = subgroupAny(flag);
+    if (gl_SubgroupInvocationID == gl_SubgroupSize - 1u) {
+        s_sub[gl_SubgroupID] = sub_inc;
+        s_sub_flag[gl_SubgroupID] = sub_any ? 1u : 0u;
+    }
+    barrier();
+
+    if (gl_SubgroupID == 0u) {
+        const uint num_sub = gl_NumSubgroups;
+        if (num_sub <= gl_SubgroupSize) {
+            const uint sv = (gl_SubgroupInvocationID < num_sub) ? s_sub[gl_SubgroupInvocationID] : 0u;
+            const bool sf = (gl_SubgroupInvocationID < num_sub) ? (s_sub_flag[gl_SubgroupInvocationID] != 0u) : false;
+            const uint ex = subgroupExclusiveAdd(sv);
+            const bool any_f = subgroupAny(sf);
+            if (gl_SubgroupInvocationID < num_sub)
+                s_sub[gl_SubgroupInvocationID] = ex;
+            if (gl_SubgroupInvocationID == num_sub - 1u) {
+                s_scan_total = ex + sv;
+                s_scan_flag = any_f ? 1u : 0u;
+            }
+        } else if (tid == 0u) {
+            uint acc = 0u;
+            uint any_f = 0u;
+            for (uint s = 0u; s < num_sub; ++s) {
+                const uint sv = s_sub[s];
+                s_sub[s] = acc;
+                acc += sv;
+                any_f |= s_sub_flag[s];
+            }
+            s_scan_total = acc;
+            s_scan_flag = any_f;
+        }
+    }
+    barrier();
+
+    out_total = s_scan_total;
+    out_any_flag = (s_scan_flag != 0u);
+    return sub_inc + s_sub[gl_SubgroupID];
+}
+
+void main() {
+    const uint job_idx = gl_WorkGroupID.x;
+    if (job_idx >= pc.num_jobs)
+        return;
+    const BatchPrepJob job = JobBuf(pc.jobs_va).jobs[job_idx];
+    if (job.count == 0u) {
+        // perf-frametime (split geometry, zero-cut): a pre-recorded slot no draw used dispatches nothing
+        if ((job.compact_mode & 2u) != 0u && gl_LocalInvocationIndex == 0u) {
+            Dst out_ind = Dst(job.out_ind_va);
+            out_ind.w[0] = 0u;
+            out_ind.w[1] = 0u;
+            out_ind.w[2] = 0u;
+        }
+        return;
+    }
+    const uint tid = gl_LocalInvocationIndex;
+    const bool want_compact = (job.compact_mode == 1u && job.res_heap_va != 0ul && job.res_heap_bytes >= 32u &&
+                               job.wave_size != 0u);
+
+    uint raw_x = 0u;
+    uint gy = 0u;
+    uint gz = 0u;
+    uint64_t hx64 = 0ul;
+    uint inst_rows = 0u;
+    uint wg = 0u;
+    bool lane_bad = false;
+
+    if (tid < job.count) {
+        const uint64_t arg_va = ArgPtrs(job.arg_bds_va).va[tid];
+        Src arg = Src(arg_va);
+        raw_x = arg.w[0];
+        gy = arg.w[1];
+        gz = arg.w[2];
+        hx64 = uint64_t(raw_x) * uint64_t(job.wave_groups);
+
+        Dst inst = Dst(job.inst_va + uint64_t(tid) * 128ul);
+        inst.w[20] = raw_x;
+        inst.w[21] = gy;
+        inst.w[22] = gz;
+        inst.w[23] = job.wave_groups;
+
+        const bool dims_ok = (hx64 > 0ul && gy > 0u && gz > 0u && hx64 <= 65535ul && gy <= 65535u && gz <= 65535u);
+        if (dims_ok) {
+            s_gx[tid] = uint(hx64);
+            s_gy[tid] = gy;
+            s_gz[tid] = gz;
+            const uint64_t prod = hx64 * uint64_t(gy) * uint64_t(gz);
+            wg = (prod <= uint64_t(job.max_wg)) ? uint(prod) : 0u;
+        } else {
+            s_gx[tid] = 0u;
+            s_gy[tid] = 0u;
+            s_gz[tid] = 0u;
+            wg = 0u;
+        }
+
+        if (want_compact && dims_ok) {
+            const uint table1_off = inst.w[5]; // InstanceRecord::args[1] (ResolveDescriptor table offset)
+            const uint batch = inst.w[6];      // InstanceRecord::args[2] (resolve.batch)
+            const uint bflags = inst.w[26];    // InstanceRecord::reserved[2] (per-instance batched_flags)
+            const uint qc_off = unpack_qc_off(bflags);
+            const uint qr_off = unpack_qr_off(bflags);
+            const uint rc_off = unpack_rc_off(bflags);
+            const uint max_end = max(max(qc_off, qr_off), rc_off) + 32u;
+            bool ok = ((bflags & 1u) != 0u) && (gz == 1u) && ((table1_off & 3u) == 0u) &&
+                      (job.res_heap_bytes >= max_end) && (table1_off <= job.res_heap_bytes - max_end);
+            uint rows_per_batch = 0u;
+            if (ok) {
+                const uint64_t t1 = job.res_heap_va + uint64_t(table1_off);
+                Src c_v = Src(t1 + uint64_t(rc_off));
+                const uint cw0 = c_v.w[0];
+                const uint cw1 = c_v.w[1];
+                const uint cw2 = c_v.w[2];
+                const uint cw3 = c_v.w[3];
+                const uint64_t c_va = vsharp_addr(cw0, cw1);
+                const uint64_t c_bytes = vsharp_bytes(cw1, cw2, cw3);
+                if (c_va != 0ul && 0x50ul <= c_bytes)
+                    rows_per_batch = Src(c_va + 0x4cul).w[0];
+
+                Src r_v = Src(t1 + uint64_t(qr_off));
+                const uint rw1 = r_v.w[1];
+                const uint rw2 = r_v.w[2];
+                const uint r_stride = (rw1 >> 16u) & 0x3fffu;
+                if (rw2 != 0u && r_stride != 2u && r_stride != 4u)
+                    ok = false;
+
+                Src q_v = Src(t1 + uint64_t(qc_off));
+                const uint qw1 = q_v.w[1];
+                const uint qw2 = q_v.w[2];
+                const uint qw3 = q_v.w[3];
+                const uint q_stride = (qw1 >> 16u) & 0x3fffu;
+                const uint q_oob = (qw3 >> 28u) & 3u;
+                if (qw2 != 0u && q_stride != 4u && !(q_oob == 3u && q_stride == 0u))
+                    ok = false;
+            }
+            if (ok) {
+                s_table1_off[tid] = table1_off;
+                s_inst_batch[tid] = batch;
+                s_rows_per_batch[tid] = rows_per_batch;
+                s_qc_off[tid] = qc_off;
+                s_qr_off[tid] = qr_off;
+                inst_rows = gy;
+            } else {
+                lane_bad = true;
+            }
+        }
+    }
+
+    if (want_compact) {
+        uint total_rows = 0u;
+        bool any_bad = false;
+        const uint row_inc = scan256_with_flag(inst_rows, lane_bad, tid, total_rows, any_bad);
+        if (!any_bad && total_rows <= kMaxCompactRows) {
+            if (tid == 0u)
+                s_base[0] = 0u;
+            s_base[tid + 1u] = row_inc;
+            barrier();
+
+            // Phase 1: cooperatively evaluate every (inst, y) row's active workgroup count from QueueCounts.
+            for (uint r = tid; r < total_rows; r += 256u) {
+                uint lo = 0u;
+                uint hi = job.count;
+                while (lo + 1u < hi) {
+                    const uint mid = (lo + hi) >> 1u;
+                    if (s_base[mid] <= r)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                const uint inst = lo;
+                const uint y = r - s_base[inst];
+                const uint row_slot = s_rows_per_batch[inst] * s_inst_batch[inst] + y;
+                const uint64_t t1 = job.res_heap_va + uint64_t(s_table1_off[inst]);
+
+                Src r_v = Src(t1 + uint64_t(s_qr_off[inst]));
+                const uint rw0 = r_v.w[0];
+                const uint rw1 = r_v.w[1];
+                const uint rw2 = r_v.w[2];
+                const uint64_t r_va = vsharp_addr(rw0, rw1);
+                const uint r_stride = (rw1 >> 16u) & 0x3fffu;
+                uint row = 0u;
+                if (r_va != 0ul && row_slot < rw2) {
+                    if (r_stride == 2u) {
+                        const uint64_t addr = r_va + uint64_t(row_slot) * 2ul;
+                        const uint word = Src(addr & ~3ul).w[0];
+                        const uint shift = uint(addr & 2ul) * 8u;
+                        row = (word >> shift) & 0xffffu;
+                    } else if (r_stride == 4u) {
+                        row = Src(r_va + uint64_t(row_slot) * 4ul).w[0];
+                    }
+                }
+
+                Src q_v = Src(t1 + uint64_t(s_qc_off[inst]));
+                const uint qw0 = q_v.w[0];
+                const uint qw1 = q_v.w[1];
+                const uint qw2 = q_v.w[2];
+                const uint qw3 = q_v.w[3];
+                const uint64_t q_va = vsharp_addr(qw0, qw1);
+                const uint q_oob = (qw3 >> 28u) & 3u;
+                const uint q_elems = (q_oob == 3u) ? (qw2 >> 2u) : qw2;
+                uint cnt = 0u;
+                if (q_va != 0ul && row < q_elems)
+                    cnt = Src(q_va + uint64_t(row) * 4ul).w[0];
+
+                const uint rwg = (cnt == 0u) ? 0u : min(s_gx[inst], ((cnt - 1u) / job.wave_size) + 1u);
+                s_row_meta[r] = inst | (y << 16u);
+                s_row_base[r] = rwg;
+            }
+            barrier();
+
+            // Phase 2: 256-thread chunked exclusive prefix sum over s_row_base[0..total_rows-1].
+            uint running = 0u;
+            for (uint chunk = 0u; chunk < total_rows; chunk += 256u) {
+                const uint idx = chunk + tid;
+                const uint v = (idx < total_rows) ? s_row_base[idx] : 0u;
+                uint chunk_total = 0u;
+                const uint inc = scan256(v, tid, chunk_total);
+                if (idx < total_rows)
+                    s_row_base[idx] = running + (inc - v);
+                running += chunk_total;
+                barrier();
+            }
+
+            const uint total_wg = running;
+            const uint emit_wg = min(total_wg, job.max_wg);
+            if (tid == 0u) {
+                Dst out_ind = Dst(job.out_ind_va);
+                out_ind.w[0] = emit_wg;
+                out_ind.w[1] = emit_wg != 0u ? 1u : 0u;
+                out_ind.w[2] = emit_wg != 0u ? 1u : 0u;
+            }
+
+            Dst wg_map = Dst(job.wg_map_va);
+            for (uint w = tid; w < emit_wg; w += 256u) {
+                uint lo = 0u;
+                uint hi = total_rows;
+                while (lo + 1u < hi) {
+                    const uint mid = (lo + hi) >> 1u;
+                    if (s_row_base[mid] <= w)
+                        lo = mid;
+                    else
+                        hi = mid;
+                }
+                const uint meta = s_row_meta[lo];
+                const uint inst = meta & 0xffffu;
+                const uint y = meta >> 16u;
+                const uint x = w - s_row_base[lo];
+                wg_map.w[w * 2u] = inst | (x << 16u);
+                wg_map.w[w * 2u + 1u] = y;
+            }
+            return;
+        }
+        // Fallback if compact failed or total_rows > kMaxCompactRows: clear dims for any instance whose uncompacted
+        // prod > max_wg, and barrier before reusing `s_sub` in `scan256` below.
+        if (tid < job.count && wg == 0u) {
+            s_gx[tid] = 0u;
+            s_gy[tid] = 0u;
+            s_gz[tid] = 0u;
+        }
+        barrier();
+    } else if (tid < job.count && wg == 0u) {
+        s_gx[tid] = 0u;
+        s_gy[tid] = 0u;
+        s_gz[tid] = 0u;
+    }
+
+    // Standard uncompacted 3D (gx, gy, gz) prefix sum.
+    uint total_wg_ignored = 0u;
+    const uint inc = scan256(wg, tid, total_wg_ignored);
+    if (tid == 0u)
+        s_base[0] = 0u;
+    s_base[tid + 1u] = inc;
+    barrier();
+
+    const uint total_wg = s_base[job.count];
+    const uint emit_wg = min(total_wg, job.max_wg);
+    // Split geometry (compact_mode bit 1, perf-frametime): each instance's first workgroup and the emitted count into
+    // InstanceRecord reserved[0..1] (+96, +100); overflow is counted at the 64-bit address in res_heap_va: [0] runs
+    // that overflowed their index table, [1] the largest total seen, [2] runs prepared. Job 0 also resets the
+    // stretch's record pool (InstanceRecord +104, shared by the stretch's jobs): its bump counter, its capacity in data
+    // words (res_heap_bytes, which split mode does not otherwise use) and the counters' address for phase 1.
+    if ((job.compact_mode & 2u) != 0u) {
+        if (tid < job.count) {
+            Dst inst = Dst(job.inst_va);
+            inst.w[tid * 32u + 24u] = s_base[tid];
+            inst.w[tid * 32u + 25u] = emit_wg;
+        }
+        // the job the host flagged (wave_size == 1: the first slot that got a draw) resets the pool header; a prologue
+        // with no draw has no flagged job and never touches its pool
+        if (job.wave_size == 1u && tid == 0u) {
+            Dst inst0 = Dst(job.inst_va);
+            Dst ph = Dst(uint64_t(inst0.w[26]) | (uint64_t(inst0.w[27]) << 32u));
+            ph.w[0] = 0u;
+            ph.w[1] = job.res_heap_bytes;
+            ph.w[2] = uint(job.res_heap_va);
+            ph.w[3] = uint(job.res_heap_va >> 32u);
+        }
+        if (tid == 0u && job.res_heap_va != 0ul) {
+            Dst ctr = Dst(job.res_heap_va);
+            if (total_wg > job.max_wg)
+                atomicAdd(ctr.w[0], 1u);
+            atomicMax(ctr.w[1], total_wg);
+            atomicAdd(ctr.w[2], 1u);
+            atomicAdd(ctr.w[3], emit_wg); // groups emitted (accounting)
+        }
+    }
+    if (tid == 0u) {
+        Dst out_ind = Dst(job.out_ind_va);
+        out_ind.w[0] = emit_wg;
+        out_ind.w[1] = emit_wg != 0u ? 1u : 0u;
+        out_ind.w[2] = emit_wg != 0u ? 1u : 0u;
+    }
+
+    Dst wg_map = Dst(job.wg_map_va);
+    for (uint w = tid; w < emit_wg; w += 256u) {
+        // Largest `lo` in [0, job.count) with s_base[lo] <= w; skips zero-sized instances automatically.
+        uint lo = 0u;
+        uint hi = job.count;
+        while (lo + 1u < hi) {
+            const uint mid = (lo + hi) >> 1u;
+            if (s_base[mid] <= w)
+                lo = mid;
+            else
+                hi = mid;
+        }
+        const uint inst = lo;
+        const uint local = w - s_base[inst];
+        const uint gx = s_gx[inst];
+        const uint gy_i = s_gy[inst];
+        const uint x = local % gx;
+        const uint yz = local / gx;
+        const uint y = yz % gy_i;
+        const uint z = yz / gy_i;
+        wg_map.w[w * 2u] = inst | (x << 16u);
+        wg_map.w[w * 2u + 1u] = y | (z << 16u);
+    }
+}

@@ -1,0 +1,66 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Midpoint interpolation in display space. Motion points from the new scene to
+// the old one in render pixels. The separate interface plane is composed later.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform texture2D previous;
+layout(binding=1) uniform texture2D scene;
+layout(binding=2) uniform texture2D composed;
+layout(binding=3) uniform texture2D velocity;
+layout(binding=4) uniform texture2D depth;
+layout(binding=5) uniform writeonly image2D interpolated;
+layout(binding=6) uniform writeonly image2D history;
+layout(push_constant) uniform Parameters {
+    ivec2 origin, extent, renderSize, vectorSize;
+    vec2 scale;
+    uint reset, inverted;
+} pc;
+
+ivec2 bounded(ivec2 p) { return clamp(p, pc.origin, pc.origin + pc.extent - 1); }
+vec3 sampleScene(texture2D image, vec2 p) {
+    ivec2 q = ivec2(floor(p));
+    vec2 f = fract(p);
+    vec3 a = mix(texelFetch(image, bounded(q), 0).rgb, texelFetch(image, bounded(q + ivec2(1,0)), 0).rgb, f.x);
+    vec3 b = mix(texelFetch(image, bounded(q + ivec2(0,1)), 0).rgb, texelFetch(image, bounded(q + 1), 0).rgb, f.x);
+    return mix(a,b,f.y);
+}
+vec2 motion(vec2 pixel) {
+    vec2 uv = (pixel + 0.5 - vec2(pc.origin)) / vec2(pc.extent);
+    ivec2 q = ivec2(floor(uv * vec2(pc.renderSize) - 0.5));
+    // Use the nearest of four surfaces at a depth edge, not a blend of unrelated velocities.
+    float best = -1.0;
+    ivec2 selected = ivec2(0);
+    for (int i=0; i<4; i++) {
+        ivec2 t = clamp(q + ivec2(i & 1, i >> 1), ivec2(0), pc.renderSize - 1);
+        float z = texelFetch(depth,t,0).x;
+        if (pc.inverted == 0) z = 1.0 - z;
+        if (z > best) { best = z; selected = t; }
+    }
+    ivec2 v = ivec2((vec2(selected)+0.5) * vec2(pc.vectorSize) / vec2(pc.renderSize));
+    vec2 m = texelFetch(velocity,clamp(v,ivec2(0),pc.vectorSize-1),0).xy * pc.scale;
+    return any(isnan(m)) || any(isinf(m)) || any(greaterThan(abs(m),vec2(pc.extent))) ? vec2(0) : m;
+}
+void main() {
+    ivec2 q = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(q, textureSize(composed,0)))) return;
+    vec4 present = texelFetch(composed,q,0);
+    vec3 latest = texelFetch(scene,q,0).rgb;
+    imageStore(history,q,vec4(latest,1));
+    if (pc.reset != 0 || any(notEqual(bounded(q),q)) || any(greaterThan(abs(latest-present.rgb),vec3(2.0/255.0)))) {
+        imageStore(interpolated,q,present);
+        return;
+    }
+    vec2 p = vec2(q);
+    vec2 offset = 0.5 * motion(p);
+    offset = 0.5 * motion(p - offset);
+    vec2 old = p + offset, current = p - offset;
+    vec2 lo = vec2(pc.origin), hi = lo + vec2(pc.extent) - 1.0;
+    if (any(lessThan(min(old,current),lo)) || any(greaterThan(max(old,current),hi))) {
+        imageStore(interpolated,q,present);
+        return;
+    }
+    vec3 a = sampleScene(previous,old), b = sampleScene(scene,current);
+    // Reject disocclusions. Do not mix an old surface into a newly visible one.
+    float weight = 0.5 * (1.0 - smoothstep(0.10,0.35,length(a-b)));
+    imageStore(interpolated,q,vec4(mix(b,a,weight),present.a));
+}

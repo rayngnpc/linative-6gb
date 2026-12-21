@@ -1,0 +1,33 @@
+// The timeline's channels and the per-present ledger's buckets (timeline.h). Names are what VKX_TIMELINE takes,
+// what the .tlb file's tables and perf/*.tsv columns say, and what the readers (timeline.py) key on. Append only:
+// an index is part of the file format.
+//
+//   TL_CHANNEL(symbol, "name", on by default, "what its records are")
+//   TL_BUCKET(symbol, "name", "what time it holds")
+
+TL_CHANNEL(frame,   "frame",   1, "Frame marks: one per present, arg = the frame.")
+TL_CHANNEL(gpu,     "gpu",     1, "GPU spans from submission brackets (raw GPU ticks, queue in aux) and GPU clock calibrations.")
+TL_CHANNEL(gpu_op,  "gpu_op",  0, "Per-operation GPU spans (perturbing: isolation stamps baked into recordings).")
+TL_CHANNEL(submit,  "submit",  1, "Host-side submission work: Close, ExecuteCommandLists, the submission worker.")
+TL_CHANNEL(wait,    "wait",    1, "A thread blocked: GuestThread::WaitScope (game threads) and host waits.")
+TL_CHANNEL(host,    "host",    1, "Host work worth naming (diag::SlowSpan and host zones).")
+TL_CHANNEL(memory,  "memory",  0, "Memory traffic: uploads, residency, page maps.")
+TL_CHANNEL(sample,  "sample",  1, "CPU samples (the app's sampler owns when they are taken).")
+TL_CHANNEL(sched,   "sched",   1, "Context switches (perf_event context_switch records).")
+TL_CHANNEL(counter, "counter", 0, "Periodic counters (hardware counters, queue depths).")
+TL_CHANNEL(game,    "game",    1, "The game's frame phases (its frame-trace ring and the host's tags), on the game threads' tracks.")
+TL_CHANNEL(phases,  "phases",  0, "Phase breakdowns of slow host operations (over GFX_STUTTER_THRESHOLD_US, default 2 ms): a zone per operation, its text the phases.")
+TL_CHANNEL(lock,    "lock",    1, "Contended mutex/lock waits (diag::TimedLockGuard / TL_LOCK_GUARD).")
+
+// Bucket 0 is "none" (a zone that feeds no bucket). A bucket's time is exclusive: a bucketed zone inside another
+// bucketed zone on the same thread is taken out of the outer one, so a thread's buckets never sum past its wall time.
+TL_BUCKET(close,     "close",     "Closing command lists: translating the game's recordings.")
+TL_BUCKET(submit,    "submit",    "Submitting: ExecuteCommandLists, the submission worker's queue calls, ordering watermarks.")
+TL_BUCKET(flush,     "flush",     "Flushing GPU-visible memory the game wrote.")
+TL_BUCKET(wait_gpu,  "wait_gpu",  "Waiting for the card: fences, queue room, GPU completion.")
+TL_BUCKET(wait_game, "wait_game", "A game thread blocked in a Win32 wait on another game thread.")
+TL_BUCKET(present,   "present",   "Presenting: the present on the submitter thread, acquire and vkQueuePresentKHR.")
+TL_BUCKET(pacing,    "pacing",    "Frame pacing holding a present back for its cadence.")
+TL_BUCKET(compile,   "compile",   "Building pipelines or waiting for one being built.")
+TL_BUCKET(storage,   "storage",   "DirectStorage reads, decodes and resolves.")
+TL_BUCKET(sleep,     "sleep",     "A game thread in Sleep (often the game's own frame limiter).")

@@ -1,0 +1,170 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+#extension GL_KHR_shader_subgroup_basic : require
+#extension GL_KHR_shader_subgroup_ballot : require
+#extension GL_KHR_shader_subgroup_arithmetic : require
+
+layout(local_size_x = 64, local_size_y = 1, local_size_z = 1) in;
+
+struct InstDesc {
+    uvec4 r0;
+    uvec4 r1;
+    uvec4 r2;
+    uint id_mask;
+    uint sbt_flags;
+    uint64_t blas_va;
+};
+
+struct BlasMapEntry {
+    uint64_t guest_va;
+    uint64_t native_addr;
+    uint64_t gen;
+};
+
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer SrcInsts {
+    InstDesc items[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) writeonly buffer DstInsts {
+    InstDesc items[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer BlasMap {
+    BlasMapEntry entries[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) buffer MissLog {
+    uint miss_count;
+    uint first_inst_idx;
+    uint64_t first_blas_va;
+#ifdef RT_CHECK_INVARIANTS
+    uint dangling_count;
+    uint first_dangling_inst_idx;
+    uint64_t first_dangling_blas_va;
+    uint nonfinite_count;
+    uint first_nonfinite_inst_idx;
+    uint64_t first_nonfinite_blas_va;
+    uint first_nonfinite_word;
+    uint first_nonfinite_elem;
+#endif
+    uint used_bits[];
+};
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint64_t map_addr;
+    uint64_t miss_addr;
+    uint64_t empty_blas_addr;
+    uint inst_count;
+    uint map_count;
+} pc;
+
+void main() {
+    uint i = gl_GlobalInvocationID.x;
+    if (i >= pc.inst_count)
+        return;
+    SrcInsts src = SrcInsts(pc.src_addr);
+    DstInsts dst = DstInsts(pc.dst_addr);
+    InstDesc d = src.items[i];
+    uint64_t native_blas = 0ul;
+    bool found = false;
+    uint found_idx = 0u;
+    if (d.blas_va != 0ul && pc.map_count > 0u) {
+        BlasMap bm = BlasMap(pc.map_addr);
+        uint lo = 0u;
+        uint hi = pc.map_count;
+        while (lo < hi) {
+            uint mid = (lo + hi) >> 1;
+            uint64_t key = bm.entries[mid].guest_va;
+            if (key < d.blas_va)
+                lo = mid + 1u;
+            else
+                hi = mid;
+        }
+        if (lo < pc.map_count && bm.entries[lo].guest_va == d.blas_va) {
+            native_blas = bm.entries[lo].native_addr;
+            found = true;
+            found_idx = lo;
+        }
+    }
+    // Legal empty/inactive instances have blas_va == 0 or InstanceMask == 0 (top byte of id_mask).
+    // Active instances either mark their referenced BLAS map index in used_bits[] (so the host prunes unreferenced
+    // BLAS pins on completion) or record a missing required BLAS.
+    bool active_inst = (d.blas_va != 0ul) && ((d.id_mask >> 24u) != 0u);
+    if (active_inst && pc.miss_addr != 0ul) {
+        MissLog ml = MissLog(pc.miss_addr);
+        if (found) {
+            uint word_idx = found_idx >> 5u;
+            uint bit_mask = 1u << (found_idx & 31u);
+            // Subgroup-coalesce used_bits atomicOr updates targeting the same 32-bit word so repeated/nearby
+            // BLAS references within a warp emit a single device-local atomic instead of up to 32/64.
+            for (;;) {
+                uint target_word = subgroupBroadcastFirst(word_idx);
+                if (word_idx == target_word) {
+                    uint combined = subgroupOr(bit_mask);
+                    if (subgroupElect()) {
+                        atomicOr(ml.used_bits[target_word], combined);
+                    }
+                    break;
+                }
+            }
+        } else {
+            uint prev = atomicAdd(ml.miss_count, 1u);
+            if (prev == 0u) {
+                ml.first_inst_idx = i;
+                ml.first_blas_va = d.blas_va;
+            }
+        }
+    }
+#ifdef RT_CHECK_INVARIANTS
+    if (pc.miss_addr != 0ul) {
+        MissLog ml = MissLog(pc.miss_addr);
+        // Every non-null guest BLAS reference (including mask == 0) must resolve to a live, non-retired BLAS.
+        if (d.blas_va != 0ul && !found) {
+            uint prev_d = atomicAdd(ml.dangling_count, 1u);
+            if (prev_d == 0u) {
+                ml.first_dangling_inst_idx = i;
+                ml.first_dangling_blas_va = d.blas_va;
+            }
+        }
+        // Every active instance's 3x4 affine transform matrix must contain strictly finite IEEE-754 float32 values.
+        if (active_inst) {
+            uint words[12] = uint[12](
+                d.r0.x, d.r0.y, d.r0.z, d.r0.w,
+                d.r1.x, d.r1.y, d.r1.z, d.r1.w,
+                d.r2.x, d.r2.y, d.r2.z, d.r2.w
+            );
+            uint bad_word = 0u;
+            uint bad_elem = 12u;
+            for (uint e = 0u; e < 12u; ++e) {
+                if ((words[e] & 0x7f800000u) == 0x7f800000u) {
+                    bad_word = words[e];
+                    bad_elem = e;
+                    break;
+                }
+            }
+            if (bad_elem < 12u) {
+                uint prev_nf = atomicAdd(ml.nonfinite_count, 1u);
+                if (prev_nf == 0u) {
+                    ml.first_nonfinite_inst_idx = i;
+                    ml.first_nonfinite_blas_va = d.blas_va;
+                    ml.first_nonfinite_word = bad_word;
+                    ml.first_nonfinite_elem = bad_elem;
+                }
+            }
+        }
+    }
+#endif
+    // Keep Vulkan's active/inactive instance state strictly aligned with the guest (d.blas_va != 0):
+    // guest-disabled (blas_va == 0) stays 0 (inactive), while unresolved non-zero guest BLAS VAs (including
+    // mask == 0 instances) point at the host's valid empty BLAS (degenerate -> active, hits zero geometry) so a
+    // BLAS appearing or disappearing between a TLAS build and MODE_UPDATE never flips 0 <-> non-0.
+    if (d.blas_va != 0ul && !found)
+        native_blas = pc.empty_blas_addr;
+    // Strip Xbox-only high instance flag bits 6..7 (0xc0 = D3D12XBOX_RAYTRACING_INSTANCE_FLAG_USE_TAPU16,
+    // emitted by gfxBvh_EncodeTlasInstanceFlags at 0x1455aceb0) which are undefined in VkGeometryInstanceFlagBitsKHR,
+    // preserving the 24-bit SBT offset and valid Vulkan flags bits 0..5 (0x3f).
+    d.sbt_flags &= 0x3fffffffu;
+    d.blas_va = native_blas;
+    dst.items[i] = d;
+}

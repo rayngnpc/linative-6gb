@@ -1,0 +1,6 @@
+name	id	args	ret	convert	params	doc
+angle	79f684442f201e3b	ffff	f	degrees	x1,y1,x2,y2	Angle between the 2D vectors (x1, y1) and (x2, y2) in degrees, 0 to 180
+closest_point	65313a107c5339a2	v+v+v+b	v+	-	point,from,to,clamp	Closest point to point on the line from-to; clamp true keeps it on the segment, false does not
+closest_point_fraction	c1e9863f280d9a9b	v+v+v+i	f	-	point,from,to,clamp	Fraction of closest_point along from-to, 0 at from, 1 at to; clamp 1 keeps it 0 to 1, 0 does not
+heading	06d8e39dc72adfd0	ff	f	degrees	x,y	Heading of the direction (x, y) in degrees: north 0, west 90, south 180, east 270
+noise	527163d2ebce5901	v+	f	-	position	Smooth noise at a 3D point, 0 to 1; 0.5 at whole-number coordinates; same point, same value

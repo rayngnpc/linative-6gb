@@ -1,0 +1,39 @@
+# Serial class: control, synchronization, no-ops, and vertex fetch (s_swappc_b64).
+# name	exactness
+# Decisions:
+# - s_nop, s_waitcnt, s_inst_prefetch, s_waitcnt_vscnt, v_nop emit nothing.
+# - s_setreg_imm32_b32 emits nothing: FLAT_SCR_LO/HI, and MODE where every field keeps its launch value but [3:2] (f16
+#   and f64 rounding), which may be set to 0 or 3; the register pass carries MODE to each instruction (`Fact::mode`).
+#   Other hardware registers, other fields and the values 1 and 2 of [3:2] are refused.
+# - s_swappc_b64 is accepted only as the vertex fetch at offset 0 of a vertex program (s[4:5]).
+# - s_sendmsg is accepted as a mesh program's MSG_GS_ALLOC_REQ: its m0 goes to the shell's group-shared word, whose
+#   counts SetMeshOutputsEXT takes after the body (src/emit/stage_mesh.cpp); and as MSG_ORDERED_PS_DONE, nothing, in a
+#   pixel program with a rasteriser-ordered section, whose shell holds the section around the whole body
+#   (src/emit/stage_pixel.cpp). Such a program's s_setreg_b32 of HW_REG_POPS_PACKER emits nothing too; s_setreg_b32
+#   of any other register is refused. s_sleep emits nothing (a hint).
+# - s_setpc_b64 is accepted only as a long jump (s_getpc_b64; s_add_u32 or s_sub_u32 of a literal; s_addc_u32 or
+#   s_subb_u32 of 0; s_setpc_b64, on one register pair, in a row: src/program.cpp): an edge of the graph to its target,
+#   emitted as structured control flow like s_branch. The four still run (s_getpc's register pair is written).
+#   Refused for now in a program past 16,384 instructions (every one in the corpus: design section 2).
+# - s_getpc_b64 returns a fixed fake code base (0x7f00_0000_0000 + offset + 4) matched by global loads into the code.
+s_nop	nothing
+s_waitcnt	nothing
+s_inst_prefetch	nothing
+s_endpgm	exact
+s_cbranch_scc1	exact
+s_swappc_b64	exact
+s_waitcnt_vscnt	nothing
+v_nop	nothing
+s_setreg_imm32_b32	nothing
+s_branch	exact
+s_setpc_b64	exact
+s_cbranch_scc0	exact
+s_cbranch_execz	exact
+s_cbranch_execnz	exact
+s_cbranch_vccz	exact
+s_cbranch_vccnz	exact
+s_barrier	exact
+s_getpc_b64	exact
+s_sendmsg	exact
+s_setreg_b32	nothing
+s_sleep	nothing

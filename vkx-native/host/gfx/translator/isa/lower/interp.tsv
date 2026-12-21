@@ -1,0 +1,21 @@
+# Serial class: pixel interpolation (design 5.6).
+# name	exactness
+# Decisions:
+# - Matched v_interp_p1/p2 pairs on launch I/J become plain perspective inputs; v_interp_mov p0-only attributes become flat inputs.
+# - Unpaired p1/p2 use OpFmaKHR (requires VK_KHR_shader_fma; not run on llvmpipe in tests); NaN payload differences excused.
+# - Inputs are per ISG1 element (a register may hold two); a channel outside every element's mask reads the register's
+#   first element, whose location carries every channel the vertex program exported (exports.tsv).
+# - The 16-bit pair reads halves of the attribute words, which the programs pack themselves (a float16 element's
+#   channel may hold two halves or one f32): it is always per-vertex, P10 = P1 - P0 and P20 = P2 - P0 formed in f32
+#   from the halves (exact). p1ll: P10 * I + P0 fused to f32, exact against the interpreter (the hardware oracle's
+#   rows: sim/memops.py `interp`). p2_f16: P20 * J + S fused to f32, then rounded to f16 into the low half, the upper
+#   half kept; the hardware rounds once to f16, so a result can differ by one f16 unit where the f32 value is a tie
+#   between two halves: device-defined, the one interpolation row that is. After `s_setreg_imm32_b32
+#   hwreg(HW_REG_MODE, 2, 2), 3` (4,776 pixel programs) it rounds toward zero, and the lowering is exact: once, from
+#   the exact product and sum in f64 (src/emit/float.cpp `fma_f16`; tests/mode.py). The same construction would make
+#   the launch mode's form exact too; it is not used there, so that no program without a MODE write changes.
+v_interp_p1_f32	exact
+v_interp_p2_f32	exact
+v_interp_mov_f32	exact
+v_interp_p1ll_f16	exact
+v_interp_p2_f16	device

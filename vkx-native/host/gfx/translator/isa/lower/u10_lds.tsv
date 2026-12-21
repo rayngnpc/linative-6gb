@@ -1,0 +1,34 @@
+# Family U10: local data share (DS) reads, writes, and atomics.
+# name	exactness
+# Decisions:
+# - Only the builder's shell declares a local data share today; in any other shell a DS row is refused by form.
+#   GDS is refused. The cross-lane rows (ds_bpermute_b32, ds_swizzle_b32) are S3's and S4's, not here.
+# - Every dword (halfword for the 16-bit rows) is checked on its own against the program's LDS size: an element
+#   wholly inside is read or written, one outside reads 0 and is not written; an atomic outside returns 0.
+# - Addresses are taken as aligned to the element (the low bits are dropped); misaligned addresses are not measured.
+# - Atomics are relaxed, at workgroup scope. ds_cmpst_rtn_b32 stores DATA1 where memory equals DATA0.
+#   A 16-bit write clears and sets its half atomically (another lane may write the other half at once).
+# - The value a _rtn atomic returns when several active lanes name one address depends on the order the lanes are
+#   served (lane order on the console, unspecified in Vulkan): that is a channel between lanes, S4's to order.
+ds_write_b32	exact
+ds_write_b64	exact
+ds_write2_b32	exact
+ds_write2st64_b32	exact
+ds_write2_b64	exact
+ds_write_b16	exact
+ds_write_b16_d16_hi	exact
+ds_read_b32	exact
+ds_read_b64	exact
+ds_read2_b32	exact
+ds_read2st64_b32	exact
+ds_read_u16	exact
+ds_read_u16_d16_hi	exact
+ds_add_u32	exact
+ds_and_b32	exact
+ds_or_b32	exact
+ds_max_i32	exact
+ds_max_u32	exact
+ds_min_u32	exact
+ds_add_rtn_u32	exact
+ds_wrxchg_rtn_b32	exact
+ds_cmpst_rtn_b32	exact

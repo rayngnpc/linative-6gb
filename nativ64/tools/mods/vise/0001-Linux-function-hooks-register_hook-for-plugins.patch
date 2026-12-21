@@ -1,0 +1,788 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 12:34:40 +0000
+Subject: [PATCH 01/11] Linux: function hooks (register_hook) for plugins
+
+hook_memory on Linux x64 (mmap near the target, mprotect, compare-and-swap
+on the patched words), EntryHook on top of it, and the Linux core now gives
+plugins the target image, hooks and the log history as the Windows core
+does. The entry hook tests run their live hooks on Linux too (ms_abi).
+---
+ adapters/linux_preload/linux_core_preload.cpp |   9 +
+ core/CMakeLists.txt                           |   1 +
+ core/src/entry_hook.cpp                       |  51 ++-
+ core/src/hook_memory.hpp                      |  23 +-
+ core/src/hook_memory_linux.cpp                | 379 ++++++++++++++++++
+ hosts/test-host/entry_hook_tests.cpp          |  22 +-
+ hosts/test-host/hook_test_page.hpp            |  72 ++++
+ 7 files changed, 539 insertions(+), 18 deletions(-)
+ create mode 100644 core/src/hook_memory_linux.cpp
+
+diff --git a/adapters/linux_preload/linux_core_preload.cpp b/adapters/linux_preload/linux_core_preload.cpp
+index 98156aa..6099043 100644
+--- a/adapters/linux_preload/linux_core_preload.cpp
++++ b/adapters/linux_preload/linux_core_preload.cpp
+@@ -11,6 +11,7 @@
+ #include <vise/core_config.hpp>
+ #include <vise/core_runtime.h>
+ #include <vise/fault_guard.hpp>
++#include <vise/log_history.hpp>
+ #include <vise/native_registry.hpp>
+ #include <vise/offline_core.hpp>
+ #include <vise/plugin_worker.hpp>
+@@ -1008,6 +1009,8 @@ private:
+ 
+     void log(vise_log_level_t level, std::string_view message)
+     {
++        // Kept even when vise.log cannot be opened (ABI 1.7 read_log), as on Windows.
++        (void)log_history_.append(level, message);
+         std::lock_guard<std::mutex> lock(log_mutex_);
+         if (!log_stream_.is_open())
+             return;
+@@ -1251,6 +1254,11 @@ private:
+                     ", total_registered=" + std::to_string(native_registry.count()));
+ 
+             vise::offline::Core core(&LinuxCoreRuntime::plugin_log_sink, this, false);
++            (void)core.set_log_history(&log_history_); // Before any plugin loads.
++            core.set_target_image(matched_base, match->identity.image_size,
++                                  match->identity.coff_timestamp, matched_profile->build);
++            // This core runs inside the game it matched, so plugins may hook it.
++            core.set_hooks_enabled(true);
+             if (native_registry.count() > 0u) {
+                 core.set_native_registry(&native_registry);
+                 log(VISE_LOG_INFO,
+@@ -1411,6 +1419,7 @@ private:
+     std::mutex lifecycle_mutex_;
+     std::mutex log_mutex_;
+     std::ofstream log_stream_;
++    vise::core::LogHistory log_history_;
+     std::atomic<int32_t> min_log_level_{static_cast<int32_t>(VISE_LOG_INFO)};
+     std::mutex wait_mutex_;
+     std::condition_variable wait_cv_;
+diff --git a/core/CMakeLists.txt b/core/CMakeLists.txt
+index 38c2569..bd77ca5 100644
+--- a/core/CMakeLists.txt
++++ b/core/CMakeLists.txt
+@@ -26,6 +26,7 @@ add_library(vise_offline_core STATIC
+     src/story_flow.cpp
+     src/hud_hint.cpp
+     src/hook_memory.cpp
++    src/hook_memory_linux.cpp
+     src/interaction_text.cpp
+     src/item_give.cpp
+     src/item_catalog.cpp
+diff --git a/core/src/entry_hook.cpp b/core/src/entry_hook.cpp
+index 9480936..4d62985 100644
+--- a/core/src/entry_hook.cpp
++++ b/core/src/entry_hook.cpp
+@@ -383,10 +383,23 @@ EntryHook::~EntryHook() noexcept
+     (void)uninstall();
+ }
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_HOOK_MEMORY
+ 
+ namespace {
+ 
++#if VISE_NEAR_HOOK_WIN64
++using SlotWord = LONG64;
++
++LONG64 exchange_slot(volatile LONG64* slot, LONG64 value) noexcept
++{
++    return InterlockedExchange64(slot, value);
++}
++
++void* exchange_pointer(void** where, void* value) noexcept
++{
++    return InterlockedExchangePointer(where, value);
++}
++
+ // How many bytes at `address` can be read as code: 0 unless it is committed,
+ // executable, readable memory. Stops at the end of its region.
+ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
+@@ -404,6 +417,24 @@ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
+     const auto end = reinterpret_cast<std::uintptr_t>(mbi.BaseAddress) + mbi.RegionSize;
+     return std::min<std::size_t>(wanted, end - start);
+ }
++#else
++using SlotWord = int64_t;
++
++int64_t exchange_slot(volatile int64_t* slot, int64_t value) noexcept
++{
++    return __atomic_exchange_n(slot, value, __ATOMIC_SEQ_CST);
++}
++
++void* exchange_pointer(void** where, void* value) noexcept
++{
++    return __atomic_exchange_n(where, value, __ATOMIC_SEQ_CST);
++}
++
++std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
++{
++    return hook_memory::code_bytes_at(address, wanted);
++}
++#endif
+ 
+ // Two pages: the first holds the stub and the trampoline and is made
+ // executable; the second stays writable and holds the detour's address, so
+@@ -421,14 +452,14 @@ constexpr uint8_t stub_jump[] = {0xFF, 0x25,
+                                  static_cast<uint8_t>(slot_disp >> 24u),
+                                  0xCC, 0xCC};
+ 
+-volatile LONG64* detour_slot(uint8_t* trampoline) noexcept
++volatile SlotWord* detour_slot(uint8_t* trampoline) noexcept
+ {
+-    return reinterpret_cast<volatile LONG64*>(trampoline - trampoline_offset + detour_slot_offset);
++    return reinterpret_cast<volatile SlotWord*>(trampoline - trampoline_offset + detour_slot_offset);
+ }
+ 
+-LONG64 slot_value(const void* address) noexcept
++SlotWord slot_value(const void* address) noexcept
+ {
+-    return static_cast<LONG64>(reinterpret_cast<std::uintptr_t>(address));
++    return static_cast<SlotWord>(reinterpret_cast<std::uintptr_t>(address));
+ }
+ 
+ } // namespace
+@@ -497,13 +528,13 @@ EntryHookResult EntryHook::install(void* target, void* detour, std::span<const u
+     // A detour that runs the moment the jump is written must find its original.
+     void* previous = nullptr;
+     if (out_original != nullptr)
+-        previous = InterlockedExchangePointer(out_original, trampoline);
++        previous = exchange_pointer(out_original, trampoline);
+     // All the expected bytes are compared again with the other threads stopped.
+     const auto result = hook_memory::patch_code(
+         site, std::span(snapshot).first(std::max(plan.checked_len, expected.size())), 0u, jump);
+     if (!result.committed) {
+         if (out_original != nullptr)
+-            (void)InterlockedExchangePointer(out_original, previous);
++            (void)exchange_pointer(out_original, previous);
+         // The caller's bytes changed after the first check: the same answer.
+         if (result.differs_at < expected.size())
+             return refuse(EntryHookResult::bytes_differ,
+@@ -524,11 +555,11 @@ bool EntryHook::uninstall() noexcept
+     if (!installed())
+         return false;
+     // From here new calls, and a thread already at the stub, run the original.
+-    const LONG64 armed = InterlockedExchange64(detour_slot(trampoline_), slot_value(trampoline_));
++    const SlotWord armed = exchange_slot(detour_slot(trampoline_), slot_value(trampoline_));
+     const auto result = hook_memory::patch_code(target_, bytes_.patched, 0u, bytes_.original);
+     if (!result.committed) {
+         // The jump stays, and so does the hook as it was.
+-        (void)InterlockedExchange64(detour_slot(trampoline_), armed);
++        (void)exchange_slot(detour_slot(trampoline_), armed);
+         return false;
+     }
+     target_ = nullptr;
+@@ -540,7 +571,7 @@ bool EntryHook::disarm() noexcept
+ {
+     if (!installed())
+         return false;
+-    (void)InterlockedExchange64(detour_slot(trampoline_), slot_value(trampoline_));
++    (void)exchange_slot(detour_slot(trampoline_), slot_value(trampoline_));
+     return true;
+ }
+ 
+diff --git a/core/src/hook_memory.hpp b/core/src/hook_memory.hpp
+index ee5bd32..3511446 100644
+--- a/core/src/hook_memory.hpp
++++ b/core/src/hook_memory.hpp
+@@ -8,6 +8,15 @@
+ #include <cstdint>
+ #include <span>
+ 
++// Function hooks also install on Linux x64 (a Windows title run natively, its
++// code at the addresses its image asks for): hook_memory_linux.cpp.
++#if !VISE_NEAR_HOOK_WIN64 && defined(__linux__) && defined(__x86_64__)
++#  define VISE_HOOK_MEMORY_LINUX 1
++#else
++#  define VISE_HOOK_MEMORY_LINUX 0
++#endif
++#define VISE_HOOK_MEMORY (VISE_NEAR_HOOK_WIN64 || VISE_HOOK_MEMORY_LINUX)
++
+ #if VISE_NEAR_HOOK_WIN64
+ #  ifndef WIN32_LEAN_AND_MEAN
+ #    define WIN32_LEAN_AND_MEAN
+@@ -16,6 +25,9 @@
+ #    define NOMINMAX
+ #  endif
+ #  include <windows.h>
++#endif
++
++#if VISE_HOOK_MEMORY
+ 
+ namespace vise::core::hook_memory {
+ 
+@@ -57,7 +69,7 @@ std::uintptr_t rel32_target(std::uintptr_t end, const uint8_t* operand) noexcept
+ class ExecutableBlock {
+ public:
+     explicit ExecutableBlock(std::uintptr_t address, std::size_t size = block_size) noexcept
+-        : data_(address != 0u ? alloc_near(address, size) : nullptr) {}
++        : data_(address != 0u ? alloc_near(address, size) : nullptr), size_(size) {}
+     ~ExecutableBlock() noexcept;
+     ExecutableBlock(const ExecutableBlock&) = delete;
+     ExecutableBlock& operator=(const ExecutableBlock&) = delete;
+@@ -70,6 +82,7 @@ public:
+ 
+ private:
+     void* data_;
++    std::size_t size_;
+ };
+ 
+ // Checks all expected bytes while suspended, then writes the replacement at
+@@ -86,6 +99,13 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
+ // lock while another thread is suspended. Suspension passes take turns: the
+ // one lock is taken before any thread is suspended and released after all
+ // are resumed, so two patching threads never suspend each other.
++#if VISE_HOOK_MEMORY_LINUX
++// How many bytes at `address` can be read as code (readable, executable
++// memory), up to `wanted`; 0 when none. Stops at the end of its mapping.
++std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept;
++#endif
++
++#if VISE_NEAR_HOOK_WIN64
+ class OtherThreadsSuspended {
+ public:
+     OtherThreadsSuspended() noexcept = default;
+@@ -108,6 +128,7 @@ private:
+     std::size_t count_ = 0;
+     HANDLE lock_ = nullptr;
+ };
++#endif
+ 
+ } // namespace vise::core::hook_memory
+ 
+diff --git a/core/src/hook_memory_linux.cpp b/core/src/hook_memory_linux.cpp
+new file mode 100644
+index 0000000..f29d9e3
+--- /dev/null
++++ b/core/src/hook_memory_linux.cpp
+@@ -0,0 +1,379 @@
++// hook_memory on Linux x64: the title is a Windows image run natively by a
++// loader, so its code sits at the addresses the image asks for and a hook is
++// the same 5-byte jump to a stub within +-2 GB as on Windows.
++//
++// What differs from hook_memory.cpp: memory comes from mmap and mprotect, the
++// mappings are read from /proc/self/maps, and the process's other threads are
++// not suspended (Linux has no SuspendThread). Each patch is still written
++// with compare-and-swap on the aligned 8-byte words that hold it, so a thread
++// sees either the old bytes or the new ones; a thread stopped inside the
++// patched instruction itself, which Windows waits out, is not looked for.
++// This is how VISE's own Linux inline hook (linux_inline_hook.cpp) patches.
++
++#include "hook_memory.hpp"
++
++#if VISE_HOOK_MEMORY_LINUX
++
++#include <sys/mman.h>
++#include <unistd.h>
++
++#include <algorithm>
++#include <cerrno>
++#include <cstdio>
++#include <cstring>
++#include <limits>
++#include <mutex>
++#include <vector>
++
++namespace vise::core::hook_memory {
++namespace {
++
++// A little under 2 GB either way, so every byte of the block is in rel32 range.
++constexpr std::uintptr_t near_range = 0x7FF00000u;
++// mmap hints step by this much, as Windows' allocation granularity.
++constexpr std::uintptr_t granularity = 0x10000u;
++
++struct Mapping {
++    std::uintptr_t lo = 0u;
++    std::uintptr_t hi = 0u;
++    int prot = 0;
++};
++
++// The process's mappings, in address order. Empty when /proc/self/maps can't
++// be read.
++std::vector<Mapping> read_maps() noexcept
++{
++    std::vector<Mapping> maps;
++    std::FILE* f = std::fopen("/proc/self/maps", "re");
++    if (f == nullptr)
++        return maps;
++    try {
++        char line[512];
++        while (std::fgets(line, sizeof(line), f) != nullptr) {
++            unsigned long long lo = 0u, hi = 0u;
++            char perms[5] = {};
++            if (std::sscanf(line, "%llx-%llx %4s", &lo, &hi, perms) != 3)
++                continue;
++            int prot = PROT_NONE;
++            if (perms[0] == 'r')
++                prot |= PROT_READ;
++            if (perms[1] == 'w')
++                prot |= PROT_WRITE;
++            if (perms[2] == 'x')
++                prot |= PROT_EXEC;
++            maps.push_back({static_cast<std::uintptr_t>(lo), static_cast<std::uintptr_t>(hi), prot});
++        }
++    } catch (...) {
++        maps.clear();
++    }
++    std::fclose(f);
++    return maps;
++}
++
++const Mapping* mapping_of(const std::vector<Mapping>& maps, std::uintptr_t address) noexcept
++{
++    for (const auto& m : maps) {
++        if (address >= m.lo && address < m.hi)
++            return &m;
++    }
++    return nullptr;
++}
++
++std::uintptr_t page_size() noexcept
++{
++    const long size = ::sysconf(_SC_PAGESIZE);
++    return size > 0 ? static_cast<std::uintptr_t>(size) : 4096u;
++}
++
++std::uintptr_t align_down(std::uintptr_t v, std::uintptr_t a) noexcept
++{
++    return v - (v % a);
++}
++
++// One patch at a time from this module: a page made writable for one patch
++// must not be made read-only again by another while the first writes.
++std::mutex& patch_mutex() noexcept
++{
++    static std::mutex m;
++    return m;
++}
++
++// Makes [lo, hi) writable as well as what it was, and gives it back as it was.
++class Writable {
++public:
++    Writable(std::uintptr_t lo, std::uintptr_t hi) noexcept
++    {
++        const std::uintptr_t page = page_size();
++        lo_ = align_down(lo, page);
++        hi_ = align_down(hi - 1u, page) + page;
++        const auto maps = read_maps();
++        for (std::uintptr_t p = lo_; p < hi_; p += page) {
++            const Mapping* m = mapping_of(maps, p);
++            if (m == nullptr || count_ == pages_.size())
++                return;
++            pages_[count_++] = {p, m->prot};
++        }
++        for (std::size_t i = 0; i < count_; ++i) {
++            const int prot = pages_[i].prot | PROT_READ | PROT_WRITE;
++            if (::mprotect(reinterpret_cast<void*>(pages_[i].address), page, prot) != 0) {
++                restore();
++                return;
++            }
++        }
++        ok_ = true;
++    }
++
++    ~Writable() noexcept { (void)restore(); }
++
++    bool ok() const noexcept { return ok_; }
++
++    // False: a page's protection could not be given back.
++    bool restore() noexcept
++    {
++        bool all = true;
++        const std::uintptr_t page = page_size();
++        for (std::size_t i = 0; i < count_; ++i) {
++            if (::mprotect(reinterpret_cast<void*>(pages_[i].address), page, pages_[i].prot) != 0)
++                all = false;
++        }
++        count_ = 0u;
++        return all;
++    }
++
++private:
++    struct Page {
++        std::uintptr_t address;
++        int prot;
++    };
++    std::array<Page, 2> pages_{};
++    std::size_t count_ = 0u;
++    std::uintptr_t lo_ = 0u;
++    std::uintptr_t hi_ = 0u;
++    bool ok_ = false;
++};
++
++bool cas64(std::uintptr_t word_addr, uint64_t expected, uint64_t desired) noexcept
++{
++    return __atomic_compare_exchange_n(reinterpret_cast<uint64_t*>(word_addr), &expected, desired,
++                                       false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
++}
++
++SwapResult swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
++                           std::span<const uint8_t> replacement) noexcept
++{
++    const auto address = reinterpret_cast<std::uintptr_t>(site);
++    const auto word_addr = align_down(address, sizeof(uint64_t));
++    const auto word_offset = address - word_addr;
++    if (word_offset + replacement.size() <= sizeof(uint64_t)) {
++        const uint64_t current = read_code_word(word_addr);
++        uint64_t desired = current;
++        auto* bytes = reinterpret_cast<uint8_t*>(&desired) + word_offset;
++        if (std::memcmp(bytes, expected.data(), expected.size()) != 0)
++            return {SwapStatus::changed, false};
++        std::memcpy(bytes, replacement.data(), replacement.size());
++        return swap_code_word(word_addr, current, desired);
++    }
++    if (replacement.size() != sizeof(int32_t))
++        return {SwapStatus::changed, false};
++
++    // A rel32 operand across two words: two swaps, the second undone if the
++    // first one's word changed meanwhile.
++    const auto next_word_addr = word_addr + sizeof(uint64_t);
++    const std::size_t first_len = sizeof(uint64_t) - word_offset;
++    const std::size_t second_len = replacement.size() - first_len;
++    const uint64_t cur0 = read_code_word(word_addr);
++    const uint64_t cur1 = read_code_word(next_word_addr);
++    uint64_t des0 = cur0;
++    uint64_t des1 = cur1;
++    auto* bytes0 = reinterpret_cast<uint8_t*>(&des0) + word_offset;
++    auto* bytes1 = reinterpret_cast<uint8_t*>(&des1);
++    if (std::memcmp(bytes0, expected.data(), first_len) != 0 ||
++        std::memcmp(bytes1, expected.data() + first_len, second_len) != 0)
++        return {SwapStatus::changed, false};
++    std::memcpy(bytes0, replacement.data(), first_len);
++    std::memcpy(bytes1, replacement.data() + first_len, second_len);
++
++    std::scoped_lock lock(patch_mutex());
++    Writable w(word_addr, next_word_addr + sizeof(uint64_t));
++    if (!w.ok())
++        return {SwapStatus::protect_failed, false};
++    if (!cas64(word_addr, cur0, des0))
++        return {w.restore() ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
++    if (!cas64(next_word_addr, cur1, des1)) {
++        (void)cas64(word_addr, des0, cur0);
++        return {w.restore() ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
++    }
++    if (!w.restore())
++        return {SwapStatus::restore_protect_failed, true};
++    return {SwapStatus::ok, true};
++}
++
++} // namespace
++
++std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
++{
++    if (address == nullptr)
++        return 0u;
++    const auto start = reinterpret_cast<std::uintptr_t>(address);
++    const auto maps = read_maps();
++    const Mapping* m = mapping_of(maps, start);
++    if (m == nullptr || (m->prot & (PROT_READ | PROT_EXEC)) != (PROT_READ | PROT_EXEC))
++        return 0u;
++    return std::min<std::size_t>(wanted, m->hi - start);
++}
++
++void write_abs_jmp64(uint8_t* dst, std::uintptr_t address) noexcept
++{
++    // FF 25 00 00 00 00 <u64> : jmp qword ptr [rip + 0]
++    dst[0] = 0xFFu;
++    dst[1] = 0x25u;
++    dst[2] = 0x00u;
++    dst[3] = 0x00u;
++    dst[4] = 0x00u;
++    dst[5] = 0x00u;
++    const uint64_t addr64 = static_cast<uint64_t>(address);
++    std::memcpy(dst + 6u, &addr64, sizeof(addr64));
++}
++
++// Allocates `size` bytes (read-write) within near_range of `target`, in the
++// nearest free gap between the process's mappings: below it first, then above.
++void* alloc_near(std::uintptr_t target, std::size_t size) noexcept
++{
++    const auto maps = read_maps();
++    if (maps.empty())
++        return nullptr;
++    const std::uintptr_t lo = target > near_range ? target - near_range : granularity;
++    const std::uintptr_t hi = target <= std::numeric_limits<std::uintptr_t>::max() - near_range
++                                  ? target + near_range
++                                  : std::numeric_limits<std::uintptr_t>::max();
++    const auto try_at = [size](std::uintptr_t addr) noexcept -> void* {
++        void* p = ::mmap(reinterpret_cast<void*>(addr), size, PROT_READ | PROT_WRITE,
++                         MAP_PRIVATE | MAP_ANONYMOUS | MAP_FIXED_NOREPLACE, -1, 0);
++        if (p == MAP_FAILED)
++            return nullptr;
++        if (reinterpret_cast<std::uintptr_t>(p) != addr) { // an old kernel took it as a hint
++            ::munmap(p, size);
++            return nullptr;
++        }
++        return p;
++    };
++
++    // Free gaps: [end of one mapping, start of the next).
++    std::vector<std::pair<std::uintptr_t, std::uintptr_t>> gaps;
++    std::uintptr_t prev_end = granularity;
++    for (const auto& m : maps) {
++        if (m.lo > prev_end)
++            gaps.emplace_back(prev_end, m.lo);
++        prev_end = std::max(prev_end, m.hi);
++    }
++    gaps.emplace_back(prev_end, std::uintptr_t{0x7FFFFFFFF000u});
++
++    // Below the target, nearest first: the top of each gap under it.
++    for (auto it = gaps.rbegin(); it != gaps.rend(); ++it) {
++        const auto [g_lo, g_hi] = *it;
++        if (g_lo >= target)
++            continue;
++        const std::uintptr_t top = std::min(g_hi, target);
++        if (top < size || top - size < std::max(g_lo, lo))
++            continue;
++        if (void* p = try_at(align_down(top - size, granularity)); p != nullptr &&
++            reinterpret_cast<std::uintptr_t>(p) >= std::max(g_lo, lo))
++            return p;
++    }
++    // Above it: the bottom of each gap over it.
++    for (const auto& [g_lo, g_hi] : gaps) {
++        if (g_hi <= target)
++            continue;
++        std::uintptr_t start = std::max(g_lo, target);
++        start = align_down(start + granularity - 1u, granularity);
++        if (start >= g_hi || g_hi - start < size || start > hi - size)
++            continue;
++        if (void* p = try_at(start))
++            return p;
++    }
++    return nullptr;
++}
++
++// Replaces the 8-byte aligned word at `word_addr` if it still holds `expected`.
++SwapResult swap_code_word(std::uintptr_t word_addr, uint64_t expected, uint64_t desired) noexcept
++{
++    std::scoped_lock lock(patch_mutex());
++    Writable w(word_addr, word_addr + sizeof(uint64_t));
++    if (!w.ok())
++        return {SwapStatus::protect_failed, false};
++    const bool swapped = cas64(word_addr, expected, desired);
++    const bool restored = w.restore();
++    if (!swapped)
++        return {restored ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
++    if (!restored)
++        return {SwapStatus::restore_protect_failed, true};
++    return {SwapStatus::ok, true};
++}
++
++uint64_t read_code_word(std::uintptr_t word_addr) noexcept
++{
++    return __atomic_load_n(reinterpret_cast<const uint64_t*>(word_addr), __ATOMIC_SEQ_CST);
++}
++
++bool rel32(std::uintptr_t end, std::uintptr_t target, int32_t& out) noexcept
++{
++    const auto delta = static_cast<int64_t>(target) - static_cast<int64_t>(end);
++    if (delta < INT32_MIN || delta > INT32_MAX)
++        return false;
++    out = static_cast<int32_t>(delta);
++    return true;
++}
++
++std::uintptr_t rel32_target(std::uintptr_t end, const uint8_t* operand) noexcept
++{
++    int32_t displacement = 0;
++    std::memcpy(&displacement, operand, sizeof(displacement));
++    return end + static_cast<std::uintptr_t>(displacement);
++}
++
++ExecutableBlock::~ExecutableBlock() noexcept
++{
++    if (data_ != nullptr)
++        (void)::munmap(data_, size_);
++}
++
++bool ExecutableBlock::make_executable(std::size_t length) const noexcept
++{
++    return ::mprotect(data_, length, PROT_READ | PROT_EXEC) == 0;
++}
++
++PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::size_t offset,
++                       std::span<const uint8_t> replacement, std::atomic<void*>* published,
++                       void* value) noexcept
++{
++    if (std::memcmp(site, expected.data(), expected.size()) != 0) {
++        const auto first = std::mismatch(site, site + expected.size(), expected.begin()).first;
++        return {"hook target bytes do not match", false, static_cast<std::size_t>(first - site)};
++    }
++    void* previous = nullptr;
++    if (published != nullptr)
++        previous = published->exchange(value, std::memory_order_acq_rel);
++    const SwapResult swap =
++        swap_code_bytes(site + offset, expected.subspan(offset, replacement.size()), replacement);
++    if (!swap.committed && published != nullptr)
++        published->store(previous, std::memory_order_release);
++    switch (swap.status) {
++    case SwapStatus::ok:
++        return {nullptr, true};
++    case SwapStatus::protect_failed:
++        return {"hook target could not be made writable", false};
++    case SwapStatus::changed:
++        return {"hook target bytes changed before patching", false};
++    case SwapStatus::restore_protect_failed:
++        return {swap.committed ? "hook is installed, but its page protection could not be restored"
++                               : "hook target changed and page protection could not be restored",
++                swap.committed};
++    case SwapStatus::flush_failed:
++        return {"hook is installed, but the instruction cache could not be flushed", true};
++    }
++    return {"hook patch failed", false};
++}
++
++} // namespace vise::core::hook_memory
++
++#endif
+diff --git a/hosts/test-host/entry_hook_tests.cpp b/hosts/test-host/entry_hook_tests.cpp
+index 509cb19..f324e2a 100644
+--- a/hosts/test-host/entry_hook_tests.cpp
++++ b/hosts/test-host/entry_hook_tests.cpp
+@@ -22,7 +22,7 @@ using vise::core::EntryInsn;
+ using vise::core::EntryPlan;
+ using vise::core::plan_entry_hook;
+ using Flow = vise::core::EntryInsn::Flow;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ using namespace hook_test;
+ #endif
+ 
+@@ -332,10 +332,10 @@ bool test_refuses_unsafe_starts()
+     return true;
+ }
+ 
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+-using SumFn = int64_t (*)(int64_t, int64_t, int64_t);
+-using OneFn = int64_t (*)(int64_t);
++using SumFn = int64_t (VISE_TEST_ABI *)(int64_t, int64_t, int64_t);
++using OneFn = int64_t (VISE_TEST_ABI *)(int64_t);
+ 
+ constexpr uint8_t sum_args[] = {
+     0x48, 0x89, 0xC8, // mov rax, rcx
+@@ -346,12 +346,12 @@ constexpr uint8_t sum_args[] = {
+ 
+ void* g_original = nullptr;
+ 
+-int64_t detour_sum(int64_t a, int64_t b, int64_t c)
++VISE_TEST_ABI int64_t detour_sum(int64_t a, int64_t b, int64_t c)
+ {
+     return void_to_fn_ptr<SumFn>(g_original)(a, b, c) + 100;
+ }
+ 
+-int64_t detour_one(int64_t a)
++VISE_TEST_ABI int64_t detour_one(int64_t a)
+ {
+     return void_to_fn_ptr<OneFn>(g_original)(a) + 1000;
+ }
+@@ -554,6 +554,10 @@ bool test_refuses_bad_places()
+     return true;
+ }
+ 
++#endif
++
++#if VISE_TEST_WIN64
++
+ bool test_refuses_thread_inside_jump()
+ {
+     CodePage page;
+@@ -759,7 +763,11 @@ int main()
+         !test_plans_plain_and_relative_starts() || !test_plans_short_functions() ||
+         !test_refuses_unsafe_starts())
+         return 1;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_LINUX64
++    if (!test_hooks_and_restores() || !test_moved_instructions_still_work() ||
++        !test_refuses_bad_places())
++        return 1;
++#elif VISE_TEST_WIN64
+     if (!test_hooks_and_restores() || !test_moved_instructions_still_work() ||
+         !test_refuses_bad_places() || !test_refuses_thread_inside_jump() ||
+         !test_two_threads_patch_at_once() || !test_waits_for_another_patch() ||
+diff --git a/hosts/test-host/hook_test_page.hpp b/hosts/test-host/hook_test_page.hpp
+index 0de4f90..c8d346d 100644
+--- a/hosts/test-host/hook_test_page.hpp
++++ b/hosts/test-host/hook_test_page.hpp
+@@ -212,6 +212,78 @@ struct IatOverride {
+ 
+ } // namespace hook_test
+ 
++#  define VISE_TEST_LINUX64 0
++#  define VISE_TEST_ABI
++#elif defined(__linux__) && defined(__x86_64__)
++#  define VISE_TEST_WIN64 0
++// Linux x64 hooks a Windows title run natively: the code under test is
++// Windows x64 code, so the tests call it, and are called back, with that ABI.
++#  define VISE_TEST_LINUX64 1
++#  define VISE_TEST_ABI __attribute__((ms_abi))
++#  include <sys/mman.h>
++
++namespace hook_test {
++
++constexpr int PAGE_EXECUTE_READ = PROT_READ | PROT_EXEC;
++constexpr int PAGE_NOACCESS = PROT_NONE;
++
++struct CodePage {
++    static constexpr std::size_t size = 4096u;
++    uint8_t* bytes = nullptr;
++
++    ~CodePage()
++    {
++        if (bytes != nullptr)
++            (void)munmap(bytes, 2u * size);
++    }
++
++    bool allocate()
++    {
++        void* p = mmap(nullptr, 2u * size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        bytes = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
++        return bytes != nullptr;
++    }
++
++    bool protect(std::size_t offset, std::size_t count, int protection) const
++    {
++        return mprotect(bytes + offset, count, protection) == 0;
++    }
++};
++
++// The byte's page is executable code (PAGE_EXECUTE_READ) before and after.
++inline bool write_code_byte(uint8_t* address, uint8_t value)
++{
++    auto* const page = reinterpret_cast<uint8_t*>(reinterpret_cast<std::uintptr_t>(address) &
++                                                  ~std::uintptr_t{CodePage::size - 1u});
++    CHECK(mprotect(page, CodePage::size, PROT_READ | PROT_WRITE | PROT_EXEC) == 0);
++    *address = value;
++    CHECK(mprotect(page, CodePage::size, PAGE_EXECUTE_READ) == 0);
++    return true;
++}
++
++template <typename Fn>
++inline void* fn_ptr_to_void(Fn fn) noexcept
++{
++    void* out = nullptr;
++    static_assert(sizeof(Fn) == sizeof(void*));
++    std::memcpy(&out, &fn, sizeof(out));
++    return out;
++}
++
++template <typename Fn>
++inline Fn void_to_fn_ptr(void* ptr) noexcept
++{
++    Fn out = nullptr;
++    static_assert(sizeof(Fn) == sizeof(void*));
++    std::memcpy(&out, &ptr, sizeof(out));
++    return out;
++}
++
++} // namespace hook_test
++
+ #else
+ #  define VISE_TEST_WIN64 0
++#  define VISE_TEST_LINUX64 0
++#  define VISE_TEST_ABI
+ #endif

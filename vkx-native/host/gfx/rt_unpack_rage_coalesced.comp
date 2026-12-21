@@ -1,0 +1,201 @@
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+
+layout(local_size_x = 128, local_size_y = 1, local_size_z = 1) in;
+
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Buf {
+    uint w[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer U32Vec2Buf {
+    uvec2 v[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutU32Buf {
+    uint w[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer F32Buf {
+    float f[];
+};
+layout(buffer_reference, scalar, buffer_reference_align = 4) writeonly buffer OutF32Buf {
+    float f[];
+};
+
+struct Entry {
+    uint64_t src_addr;
+    uint64_t dst_addr;
+    uint count;
+    uint mode_flags;
+    uint first_thread;
+    uint _pad;
+};
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer EntryBuf {
+    Entry entries[];
+};
+
+layout(push_constant, scalar) uniform PC {
+    uint64_t table_addr;
+    uint entry_count;
+    uint _pad;
+} pc;
+
+shared uint s_e0;
+shared uint s_e1;
+shared Entry s_ent;
+// Cached per-workgroup geometry header when the entire 128-thread workgroup belongs to one entry (s_e0 == s_e1).
+shared uint s_m0_num_clusters;
+shared uint s_m0_num_prims;
+shared vec3 s_m1_origin;
+shared uint s_m1_axis_rot;
+shared vec3 s_m1_scale;
+
+uint find_entry(EntryBuf tbl, uint lo, uint hi, uint gid) {
+    while (lo < hi) {
+        uint mid = (lo + hi) >> 1u;
+        if (tbl.entries[mid].first_thread <= gid)
+            lo = mid + 1u;
+        else
+            hi = mid;
+    }
+    return lo;
+}
+
+uint load_u16(U32Buf b, uint idx_u16) {
+    uint word = b.w[idx_u16 >> 1u];
+    return ((idx_u16 & 1u) != 0u) ? (word >> 16u) : (word & 0xffffu);
+}
+
+void main() {
+    EntryBuf tbl = EntryBuf(pc.table_addr);
+    uint lid = gl_LocalInvocationID.x;
+    uint wg_first_gid = gl_WorkGroupID.x * 128u;
+    uint gid = wg_first_gid + lid;
+
+    // Single-lane binary search for the entry span [s_e0, s_e1] covering this 128-thread workgroup: avoids 126
+    // redundant global table binary searches per workgroup and broadcasts the Entry + geometry header through shared
+    // memory on the dominant uniform-entry fast path (s_e0 == s_e1).
+    if (lid == 0u) {
+        uint lo0 = find_entry(tbl, 0u, pc.entry_count, wg_first_gid);
+        uint e0 = (lo0 > 0u) ? (lo0 - 1u) : 0u;
+        uint lo1 = find_entry(tbl, e0, pc.entry_count, wg_first_gid + 127u);
+        uint e1 = (lo1 > 0u) ? (lo1 - 1u) : 0u;
+        s_e0 = (lo0 > 0u) ? e0 : pc.entry_count;
+        s_e1 = (lo1 > 0u) ? e1 : pc.entry_count;
+        if (lo0 > 0u && e0 == e1) {
+            Entry ent = tbl.entries[e0];
+            s_ent = ent;
+            uint mode = ent.mode_flags & 0xfu;
+            if (mode == 0u) {
+                U32Buf src = U32Buf(ent.src_addr);
+                s_m0_num_clusters = src.w[0] & 0x1ffffu;
+                s_m0_num_prims = src.w[1];
+            } else if (mode == 1u) {
+                F32Buf hdr_f = F32Buf(ent.src_addr - 32ul);
+                U32Buf hdr_u = U32Buf(ent.src_addr - 32ul);
+                s_m1_origin = vec3(hdr_f.f[0], hdr_f.f[1], hdr_f.f[2]);
+                s_m1_axis_rot = hdr_u.w[3];
+                s_m1_scale = vec3(hdr_f.f[4], hdr_f.f[5], hdr_f.f[6]);
+            }
+        }
+    }
+    barrier();
+
+    uint e0 = s_e0;
+    uint e1 = s_e1;
+    if (e0 >= pc.entry_count)
+        return;
+
+    Entry ent;
+    bool uniform_wg = (e0 == e1);
+    if (uniform_wg) {
+        ent = s_ent;
+    } else {
+        uint lo = find_entry(tbl, e0, e1 + 1u, gid);
+        if (lo == 0u)
+            return;
+        ent = tbl.entries[lo - 1u];
+    }
+
+    uint i = gid - ent.first_thread;
+    if (i >= ent.count)
+        return;
+
+    uint mode = ent.mode_flags & 0xfu;
+    if (mode == 0u) {
+        U32Buf src = U32Buf(ent.src_addr);
+        OutU32Buf dst = OutU32Buf(ent.dst_addr);
+        uint num_clusters = uniform_wg ? s_m0_num_clusters : (src.w[0] & 0x1ffffu);
+        uint num_prims = uniform_wg ? s_m0_num_prims : src.w[1];
+        if (num_clusters == 0u || i >= num_prims) {
+            dst.w[i * 3u + 0u] = 0u;
+            dst.w[i * 3u + 1u] = 0u;
+            dst.w[i * 3u + 2u] = 0u;
+            return;
+        }
+        uint tri_tbl_u32 = 3u + (num_clusters << 2u);
+        uint tri_word = src.w[tri_tbl_u32 + i];
+        uint cluster_idx = (tri_word >> 21u) & 0x7ffu;
+        if (cluster_idx >= num_clusters) {
+            dst.w[i * 3u + 0u] = 0u;
+            dst.w[i * 3u + 1u] = 0u;
+            dst.w[i * 3u + 2u] = 0u;
+            return;
+        }
+        uint c_off = 3u + (cluster_idx << 2u);
+        uint c0 = src.w[c_off];
+        uint c1 = src.w[c_off + 1u];
+        uint vert_base = ((c0 << 2u) & 0x10000u) | (c1 & 0xffffu);
+        uint vert_tbl_u16 = (tri_tbl_u32 + num_prims) << 1u;
+
+        uint v0 = load_u16(src, vert_tbl_u16 + vert_base + (tri_word & 0x7fu));
+        uint v1 = load_u16(src, vert_tbl_u16 + vert_base + ((tri_word >> 7u) & 0x7fu));
+        uint v2 = load_u16(src, vert_tbl_u16 + vert_base + ((tri_word >> 14u) & 0x7fu));
+        if ((ent.mode_flags & 0x10u) != 0u) {
+            uint tmp = v0;
+            v0 = v2;
+            v2 = tmp;
+        }
+        dst.w[i * 3u + 0u] = v0;
+        dst.w[i * 3u + 1u] = v1;
+        dst.w[i * 3u + 2u] = v2;
+    } else if (mode == 1u) {
+        U32Vec2Buf src = U32Vec2Buf(ent.src_addr);
+        OutF32Buf dst = OutF32Buf(ent.dst_addr);
+
+        vec3 origin;
+        uint axis_rot;
+        vec3 scale;
+        if (uniform_wg) {
+            origin = s_m1_origin;
+            axis_rot = s_m1_axis_rot;
+            scale = s_m1_scale;
+        } else {
+            F32Buf hdr_f = F32Buf(ent.src_addr - 32ul);
+            U32Buf hdr_u = U32Buf(ent.src_addr - 32ul);
+            origin = vec3(hdr_f.f[0], hdr_f.f[1], hdr_f.f[2]);
+            axis_rot = hdr_u.w[3];
+            scale = vec3(hdr_f.f[4], hdr_f.f[5], hdr_f.f[6]);
+        }
+
+        uvec2 w = src.v[i];
+        uint q0 = w.x >> 8u;
+        uint q1 = ((w.y & 0xffffu) << 8u) | (w.x & 0xffu);
+        uint q2 = w.y >> 16u;
+
+        float p0 = fma(float(q0), scale.x, origin.x);
+        float p1 = fma(float(q1), scale.y, origin.y);
+        float p2 = fma(float(q2), scale.z, origin.z);
+
+        vec3 pos;
+        if (axis_rot == 0u)
+            pos = vec3(p2, p1, p0);
+        else if (axis_rot == 1u)
+            pos = vec3(p1, p2, p0);
+        else
+            pos = vec3(p0, p1, p2);
+
+        dst.f[i * 3u + 0u] = pos.x;
+        dst.f[i * 3u + 1u] = pos.y;
+        dst.f[i * 3u + 2u] = pos.z;
+    }
+}

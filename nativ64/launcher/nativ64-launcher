@@ -1,0 +1,12 @@
+#!/usr/bin/env python3
+"""nativ64-launcher: pick settings and start a play run of the native Linux port."""
+
+import sys
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+
+from nativ64_launcher.cli import main  # noqa: E402
+
+if __name__ == "__main__":
+    sys.exit(main())

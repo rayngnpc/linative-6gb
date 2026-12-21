@@ -1,0 +1,13 @@
+[package]
+name = "nativ64-script"
+version = "0.1.0"
+edition = "2024"
+license = "MIT OR Apache-2.0"
+description = "Lua script engine for nativ64: threads, game-time waits, limits. The title's side is the trait Host and the Lua library."
+publish = false
+
+[dependencies]
+# Lua 5.4 built from source. `send` makes the Lua state movable between threads.
+mlua = { version = "0.12", features = ["lua54", "vendored", "send"] }
+# The processor time of the calling thread, for the tick budget.
+libc = "0.2"

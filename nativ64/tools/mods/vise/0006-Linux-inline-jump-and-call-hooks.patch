@@ -1,0 +1,523 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 15:39:19 +0000
+Subject: [PATCH 06/11] Linux: inline, jump and call hooks
+
+InlineHook gets a Linux branch: the trampoline in a block near the target,
+the patch written through hook_memory::write_code (new: the whole patch under
+the patch lock, page protection read from /proc/self/maps and given back).
+JumpHook and CallHook build wherever hook_memory does. Their execution tests
+run on Linux with ms_abi targets; the ones about parked threads and failing
+VirtualProtect stay Windows-only. NearHook stays Windows-only: it needs every
+other thread suspended.
+---
+ core/src/call_hook.cpp                |  4 +-
+ core/src/hook_memory.hpp              |  5 ++
+ core/src/hook_memory_linux.cpp        | 21 ++++++++
+ core/src/inline_hook.cpp              | 71 ++++++++++++++++++++++++++-
+ core/src/jump_hook.cpp                |  4 +-
+ hosts/test-host/call_hook_tests.cpp   | 25 ++++++----
+ hosts/test-host/hook_test_page.hpp    |  8 +--
+ hosts/test-host/inline_hook_tests.cpp | 39 +++++++++++++--
+ hosts/test-host/jump_hook_tests.cpp   | 26 +++++-----
+ 9 files changed, 170 insertions(+), 33 deletions(-)
+
+diff --git a/core/src/call_hook.cpp b/core/src/call_hook.cpp
+index 41e37d9..1bdb264 100644
+--- a/core/src/call_hook.cpp
++++ b/core/src/call_hook.cpp
+@@ -34,7 +34,7 @@ bool CallHook::install(void* site, void* detour,
+     if (expected_call.front() != 0xE8u)
+         return fail(out_error, "call hook expected_call must start with E8");
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_HOOK_MEMORY
+     const auto address = reinterpret_cast<std::uintptr_t>(site);
+     auto* site_bytes = static_cast<uint8_t*>(site);
+     std::array<uint8_t, patch_len> original{};
+@@ -81,7 +81,7 @@ bool CallHook::install(void* site, void* detour,
+ 
+ bool CallHook::uninstall() noexcept
+ {
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_HOOK_MEMORY
+     if (!installed())
+         return false;
+     const auto result = hook_memory::patch_code(
+diff --git a/core/src/hook_memory.hpp b/core/src/hook_memory.hpp
+index 3511446..549f5ea 100644
+--- a/core/src/hook_memory.hpp
++++ b/core/src/hook_memory.hpp
+@@ -103,6 +103,11 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
+ // How many bytes at `address` can be read as code (readable, executable
+ // memory), up to `wanted`; 0 when none. Stops at the end of its mapping.
+ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept;
++// The bytes at `site` (they must be `expected`) replaced by `replacement` of the same length, in
++// one write under the patch lock, page protection given back. Not atomic: for code no thread runs
++// yet (an inline hook's prologue, as on Windows).
++PatchResult write_code(uint8_t* site, std::span<const uint8_t> expected,
++                       std::span<const uint8_t> replacement) noexcept;
+ #endif
+ 
+ #if VISE_NEAR_HOOK_WIN64
+diff --git a/core/src/hook_memory_linux.cpp b/core/src/hook_memory_linux.cpp
+index f29d9e3..6691621 100644
+--- a/core/src/hook_memory_linux.cpp
++++ b/core/src/hook_memory_linux.cpp
+@@ -210,6 +210,27 @@ SwapResult swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
+ 
+ } // namespace
+ 
++PatchResult write_code(uint8_t* site, std::span<const uint8_t> expected,
++                       std::span<const uint8_t> replacement) noexcept
++{
++    if (site == nullptr || replacement.empty() || expected.size() != replacement.size())
++        return {"hook patch needs as many expected bytes as it writes", false};
++    const auto lo = reinterpret_cast<std::uintptr_t>(site);
++    std::scoped_lock lock(patch_mutex());
++    if (std::memcmp(site, expected.data(), expected.size()) != 0) {
++        const auto first = std::mismatch(site, site + expected.size(), expected.begin()).first;
++        return {"hook target bytes do not match", false, static_cast<std::size_t>(first - site)};
++    }
++    Writable w(lo, lo + replacement.size());
++    if (!w.ok())
++        return {"hook target could not be made writable", false};
++    std::memcpy(site, replacement.data(), replacement.size());
++    __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site + replacement.size()));
++    if (!w.restore())
++        return {"hook is installed, but its page protection could not be restored", true};
++    return {nullptr, true};
++}
++
+ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
+ {
+     if (address == nullptr)
+diff --git a/core/src/inline_hook.cpp b/core/src/inline_hook.cpp
+index 2adb253..f77993f 100644
+--- a/core/src/inline_hook.cpp
++++ b/core/src/inline_hook.cpp
+@@ -5,11 +5,18 @@
+ #include "hook_memory.hpp"
+ 
+ #include <algorithm>
++#include <array>
+ #include <cstring>
+ #include <limits>
+ #include <string_view>
+ #include <utility>
+ 
++#if !VISE_INLINE_HOOK_WIN64 && defined(__linux__) && defined(__x86_64__)
++#  define VISE_INLINE_HOOK_LINUX 1
++#else
++#  define VISE_INLINE_HOOK_LINUX 0
++#endif
++
+ namespace vise::core {
+ namespace {
+ 
+@@ -430,10 +437,58 @@ bool InlineHook::install_impl(void* target, void* detour,
+     if (!result.ok())
+         set_error(out_error, result.error);
+     return true;
++#elif VISE_INLINE_HOOK_LINUX
++    // The trampoline (the moved prologue, then a jump back) in a block near the target; the target
++    // patched through hook_memory, which checks the prologue again under its lock. No LMB relays
++    // on Linux: they chain another Windows hooker's detour.
++    if (chain_lmb) {
++        set_error(out_error, "LMB relay chaining is Windows only");
++        return false;
++    }
++    auto* target_bytes = static_cast<uint8_t*>(target);
++    if (hook_memory::code_bytes_at(target, patch_len) < patch_len ||
++        std::memcmp(target_bytes, expected_prologue.data(), patch_len) != 0) {
++        set_error(out_error, "inline hook target prologue does not match expected bytes");
++        return false;
++    }
++    hook_memory::ExecutableBlock block(target_addr);
++    uint8_t* tramp = block.data();
++    if (tramp == nullptr) {
++        set_error(out_error, "no memory for the inline hook trampoline");
++        return false;
++    }
++    std::memcpy(tramp, target_bytes, patch_len);
++    hook_memory::write_abs_jmp64(tramp + patch_len, target_addr + patch_len);
++    if (!block.make_executable()) {
++        set_error(out_error, "the inline hook trampoline could not be made executable");
++        return false;
++    }
++    InlineHookPatch patch{};
++    if (!patch.prepare(expected_prologue, detour_addr)) {
++        set_error(out_error, "inline hook patch could not be prepared");
++        return false;
++    }
++    if (out_trampoline != nullptr)
++        out_trampoline->store(tramp, std::memory_order_release);
++    const auto result = hook_memory::write_code(target_bytes, expected_prologue,
++                                                std::span(patch.replacement).first(patch_len));
++    if (!result.ok()) {
++        if (out_trampoline != nullptr)
++            out_trampoline->store(nullptr, std::memory_order_release);
++        set_error(out_error, result.error);
++        return false;
++    }
++    block.retain(); // a thread may run in it until the process ends, as on Windows
++    patch_ = patch;
++    target_ = target;
++    trampoline_ = tramp;
++    patch_len_ = patch_len;
++    installed_ = true;
++    return true;
+ #else
+     (void)chain_lmb;
+     (void)out_trampoline;
+-    set_error(out_error, "inline hook is only supported on Windows x64");
++    set_error(out_error, "inline hook is only supported on x64 Windows and Linux");
+     return false;
+ #endif
+ }
+@@ -460,6 +515,20 @@ bool InlineHook::uninstall() noexcept
+     patch_len_ = 0u;
+     installed_ = false;
+     return true;
++#elif VISE_INLINE_HOOK_LINUX
++    // Back to the prologue, only if the target still holds what install wrote.
++    const auto result = hook_memory::write_code(static_cast<uint8_t*>(target_),
++                                                std::span(patch_.replacement).first(patch_len_),
++                                                std::span(patch_.original).first(patch_len_));
++    if (!result.ok())
++        return false;
++    // The trampoline stays: a thread may be running in it.
++    target_ = nullptr;
++    trampoline_ = nullptr;
++    patch_ = {};
++    patch_len_ = 0;
++    installed_ = false;
++    return true;
+ #else
+     return false;
+ #endif
+diff --git a/core/src/jump_hook.cpp b/core/src/jump_hook.cpp
+index 4ef041c..8178aad 100644
+--- a/core/src/jump_hook.cpp
++++ b/core/src/jump_hook.cpp
+@@ -57,7 +57,7 @@ bool JumpHook::install(void* target, void* detour, std::span<const uint8_t> expe
+             return fail(out_error, "jump hook RIP-relative operand must not refer to the patched bytes");
+     }
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_HOOK_MEMORY
+     auto* target_bytes = static_cast<uint8_t*>(target);
+     std::array<uint8_t, 64> snapshot{};
+     std::memcpy(snapshot.data(), expected_prologue.data(), expected_prologue.size());
+@@ -118,7 +118,7 @@ bool JumpHook::install(void* target, void* detour, std::span<const uint8_t> expe
+ 
+ bool JumpHook::uninstall() noexcept
+ {
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_HOOK_MEMORY
+     if (!installed())
+         return false;
+     const auto result = hook_memory::patch_code(target_, bytes_.patched, 0u, bytes_.original);
+diff --git a/hosts/test-host/call_hook_tests.cpp b/hosts/test-host/call_hook_tests.cpp
+index 10c5bf9..f7900c7 100644
+--- a/hosts/test-host/call_hook_tests.cpp
++++ b/hosts/test-host/call_hook_tests.cpp
+@@ -13,7 +13,7 @@ namespace {
+ 
+ using vise::core::CallHook;
+ using CallBytes = std::array<uint8_t, CallHook::patch_len>;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ using namespace hook_test;
+ #endif
+ 
+@@ -27,7 +27,7 @@ bool test_requires_e8()
+     CHECK(!hook.install(code.data(), detour.data(), code, original, &error));
+     CHECK(error.find("E8") != std::string::npos);
+     CHECK(original.load() == detour.data());
+-#if !VISE_TEST_WIN64
++#if !VISE_TEST_WIN64 && !VISE_TEST_LINUX64
+     code.front() = 0xE8u;
+     CHECK(!hook.install(code.data(), detour.data(), code, original, &error));
+     CHECK(error.find("only supported on Windows x64") != std::string::npos);
+@@ -38,7 +38,7 @@ bool test_requires_e8()
+ 
+ bool test_non_win64_accepts_split_validation()
+ {
+-#if !VISE_TEST_WIN64
++#if !VISE_TEST_WIN64 && !VISE_TEST_LINUX64
+     alignas(8) std::array<uint8_t, 16> code{};
+     CallBytes detour{};
+     for (std::size_t offset : {4u, 5u, 6u}) {
+@@ -58,12 +58,12 @@ bool test_non_win64_accepts_split_validation()
+     return true;
+ }
+ 
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+-using TargetFn = int64_t (*)(int64_t, int64_t, int64_t);
++using TargetFn = int64_t (VISE_TEST_ABI *)(int64_t, int64_t, int64_t);
+ std::atomic<void*> g_original{nullptr};
+ 
+-int64_t detour_forward(int64_t a, int64_t b, int64_t c)
++VISE_TEST_ABI int64_t detour_forward(int64_t a, int64_t b, int64_t c)
+ {
+     const auto original = reinterpret_cast<TargetFn>(g_original.load(std::memory_order_acquire));
+     return original == nullptr ? -1 : original(a, b, c) + 100;
+@@ -202,6 +202,7 @@ bool test_far_call_uses_nearby_stub()
+     return true;
+ }
+ 
++#if VISE_TEST_WIN64 // VirtualQuery, parked threads, failing VirtualProtect
+ bool test_win64_split_operand_alignments_and_page_boundary()
+ {
+     for (std::size_t rem : {4u, 5u, 6u}) {
+@@ -437,6 +438,7 @@ bool test_call_reports_restore_and_flush_failures()
+     return true;
+ }
+ 
++#endif // VISE_TEST_WIN64
+ #endif
+ 
+ } // namespace
+@@ -445,13 +447,16 @@ int main()
+ {
+     if (!test_requires_e8() || !test_non_win64_accepts_split_validation())
+         return 1;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+     if (!test_checks_every_call_byte() || !test_direct_call_retargets_only_operand() ||
+-        !test_far_call_uses_nearby_stub() ||
+-        !test_win64_split_operand_alignments_and_page_boundary() ||
++        !test_far_call_uses_nearby_stub())
++        return 1;
++#endif
++#if VISE_TEST_WIN64
++    if (!test_win64_split_operand_alignments_and_page_boundary() ||
+         !test_call_refuses_threads_inside_patch() || !test_call_reports_restore_and_flush_failures())
+         return 1;
+-#else
++#elif !VISE_TEST_LINUX64
+     std::puts("Windows x64 call hook execution tests skipped");
+ #endif
+     std::puts("VISE call hook tests passed");
+diff --git a/hosts/test-host/hook_test_page.hpp b/hosts/test-host/hook_test_page.hpp
+index c8d346d..f3f7d5a 100644
+--- a/hosts/test-host/hook_test_page.hpp
++++ b/hosts/test-host/hook_test_page.hpp
+@@ -237,10 +237,12 @@ struct CodePage {
+             (void)munmap(bytes, 2u * size);
+     }
+ 
+-    bool allocate()
++    // At `address` when one is given (and free), else anywhere.
++    bool allocate(void* address = nullptr)
+     {
+-        void* p = mmap(nullptr, 2u * size, PROT_READ | PROT_WRITE | PROT_EXEC,
+-                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++        const int fixed = address != nullptr ? MAP_FIXED_NOREPLACE : 0;
++        void* p = mmap(address, 2u * size, PROT_READ | PROT_WRITE | PROT_EXEC,
++                       MAP_PRIVATE | MAP_ANONYMOUS | fixed, -1, 0);
+         bytes = p == MAP_FAILED ? nullptr : static_cast<uint8_t*>(p);
+         return bytes != nullptr;
+     }
+diff --git a/hosts/test-host/inline_hook_tests.cpp b/hosts/test-host/inline_hook_tests.cpp
+index bb02fde..8e00419 100644
+--- a/hosts/test-host/inline_hook_tests.cpp
++++ b/hosts/test-host/inline_hook_tests.cpp
+@@ -23,6 +23,14 @@
+ #else
+ #  define VISE_TEST_WIN64 0
+ #endif
++#if !VISE_TEST_WIN64 && defined(__linux__) && defined(__x86_64__)
++#  define VISE_TEST_LINUX64 1
++#  define VISE_TEST_ABI __attribute__((ms_abi))
++#  include <sys/mman.h>
++#else
++#  define VISE_TEST_LINUX64 0
++#  define VISE_TEST_ABI
++#endif
+ 
+ #define CHECK(...)                                                                \
+     do {                                                                          \
+@@ -38,12 +46,12 @@ namespace {
+ 
+ using vise::core::InlineHook;
+ 
+-using TargetFn = int64_t (*)(int64_t);
++using TargetFn = int64_t (VISE_TEST_ABI *)(int64_t);
+ 
+ TargetFn g_trampoline = nullptr;
+ int g_detour_calls = 0;
+ 
+-int64_t detour_add_100(int64_t x)
++VISE_TEST_ABI int64_t detour_add_100(int64_t x)
+ {
+     ++g_detour_calls;
+     const int64_t original_result = g_trampoline != nullptr ? g_trampoline(x) : 0;
+@@ -512,6 +520,10 @@ bool test_win64_lmb_chain()
+     return true;
+ }
+ 
++#endif // VISE_TEST_WIN64
++
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
++
+ bool test_win64_inline_hook_lifecycle()
+ {
+     // Synthetic Windows x64 function with a 16-byte register-saving prologue
+@@ -544,6 +556,7 @@ bool test_win64_inline_hook_lifecycle()
+     constexpr std::size_t patch_len = 16u;
+     static_assert(sizeof(synthetic_code) == 37u);
+ 
++#if VISE_TEST_WIN64
+     void* code_page = VirtualAlloc(nullptr,
+                                    4096u,
+                                    MEM_COMMIT | MEM_RESERVE,
+@@ -563,6 +576,16 @@ bool test_win64_inline_hook_lifecycle()
+     DWORD old_prot = 0;
+     CHECK(VirtualProtect(code_page, sizeof(synthetic_code), PAGE_EXECUTE_READ, &old_prot) != 0);
+     (void)FlushInstructionCache(GetCurrentProcess(), code_page, sizeof(synthetic_code));
++#else
++    void* code_page = ::mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    CHECK(code_page != MAP_FAILED);
++    struct PageGuard {
++        void* ptr = nullptr;
++        ~PageGuard() { (void)::munmap(ptr, 4096u); }
++    } guard{code_page};
++    std::memcpy(code_page, synthetic_code, sizeof(synthetic_code));
++    CHECK(::mprotect(code_page, 4096u, PROT_READ | PROT_EXEC) == 0); // as the game's code: not writable
++#endif
+ 
+     const auto target_fn = reinterpret_cast<TargetFn>(code_page);
+     CHECK(target_fn(10) == 17);
+@@ -682,9 +705,11 @@ bool test_win64_inline_hook_lifecycle()
+         }
+ 
+         // A thread that read the trampoline before the uninstall may still run it.
++#if VISE_TEST_WIN64
+         MEMORY_BASIC_INFORMATION info{};
+         CHECK(VirtualQuery(reinterpret_cast<void*>(stale_trampoline), &info, sizeof(info)) != 0);
+         CHECK(info.State == MEM_COMMIT);
++#endif
+         CHECK(stale_trampoline(20) == 27);
+ 
+         g_trampoline = nullptr;
+@@ -715,13 +740,15 @@ bool test_win64_inline_hook_lifecycle()
+         CHECK(target_fn(20) == 27);
+         CHECK(kept(20) == 27); // still runs the original
+         CHECK(g_detour_calls == 0);
++#if VISE_TEST_WIN64
+         (void)VirtualFree(reinterpret_cast<void*>(kept), 0, MEM_RELEASE);
++#endif
+     }
+ 
+     return true;
+ }
+ 
+-#endif // VISE_TEST_WIN64
++#endif // VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+ } // namespace
+ 
+@@ -730,7 +757,11 @@ int main()
+     if (!test_argument_validation() || !test_portable_lmb_relay_and_patch())
+         return 1;
+ #if VISE_TEST_WIN64
+-    if (!test_win64_inline_hook_lifecycle() || !test_win64_lmb_chain())
++    if (!test_win64_lmb_chain())
++        return 1;
++#endif
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
++    if (!test_win64_inline_hook_lifecycle())
+         return 1;
+ #endif
+ 
+diff --git a/hosts/test-host/jump_hook_tests.cpp b/hosts/test-host/jump_hook_tests.cpp
+index 732946a..8863505 100644
+--- a/hosts/test-host/jump_hook_tests.cpp
++++ b/hosts/test-host/jump_hook_tests.cpp
+@@ -13,7 +13,7 @@
+ namespace {
+ 
+ using vise::core::JumpHook;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ using namespace hook_test;
+ #endif
+ 
+@@ -61,7 +61,7 @@ bool test_checks_patch_bounds()
+     CHECK(error.find("cover the patch") != std::string::npos);
+     CHECK(!hook.install(code.data() + 4u, &detour, std::span(code).subspan(4u), 0u, {}, &error));
+     CHECK(error.find("aligned 8-byte word") != std::string::npos);
+-#if !VISE_TEST_WIN64
++#if !VISE_TEST_WIN64 && !VISE_TEST_LINUX64
+     CHECK(!hook.install(code.data(), &detour, code, 0u, {}, &error));
+     CHECK(error.find("only supported on Windows x64") != std::string::npos);
+ #endif
+@@ -69,7 +69,7 @@ bool test_checks_patch_bounds()
+     return true;
+ }
+ 
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+ constexpr uint8_t sum_args[] = {
+     0x48, 0x89, 0xC8, // mov rax, rcx
+@@ -78,15 +78,15 @@ constexpr uint8_t sum_args[] = {
+     0xC3,
+ };
+ 
+-using TargetFn = int64_t (*)(int64_t, int64_t, int64_t);
++using TargetFn = int64_t (VISE_TEST_ABI *)(int64_t, int64_t, int64_t);
+ std::atomic<void*> g_trampoline{nullptr};
+ 
+-int64_t detour_replace(int64_t a, int64_t b, int64_t c)
++VISE_TEST_ABI int64_t detour_replace(int64_t a, int64_t b, int64_t c)
+ {
+     return a + 10 * b + 100 * c;
+ }
+ 
+-int64_t detour_forward(int64_t a, int64_t b, int64_t c)
++VISE_TEST_ABI int64_t detour_forward(int64_t a, int64_t b, int64_t c)
+ {
+     const auto trampoline = reinterpret_cast<TargetFn>(g_trampoline.load(std::memory_order_acquire));
+     return trampoline == nullptr ? -1 : trampoline(a, b, c) + 100;
+@@ -220,6 +220,7 @@ bool test_relocated_operand_may_follow_patch()
+     return true;
+ }
+ 
++#if VISE_TEST_WIN64 // threads parked in the patch, failing VirtualProtect
+ bool test_jump_refuses_thread_inside_patch()
+ {
+     CodePage page;
+@@ -407,6 +408,7 @@ bool test_jump_reports_restore_and_flush_failures()
+     return true;
+ }
+ 
++#endif // VISE_TEST_WIN64
+ #endif
+ 
+ } // namespace
+@@ -415,13 +417,15 @@ int main()
+ {
+     if (!test_checks_relocation_bounds() || !test_checks_patch_bounds())
+         return 1;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+     if (!test_three_argument_replacement() || !test_plain_trampoline_and_restore() ||
+-        !test_relocates_rip_relative_load() || !test_relocated_operand_may_follow_patch() ||
+-        !test_jump_refuses_thread_inside_patch() ||
+-        !test_jump_reports_restore_and_flush_failures())
++        !test_relocates_rip_relative_load() || !test_relocated_operand_may_follow_patch())
++        return 1;
++#endif
++#if VISE_TEST_WIN64
++    if (!test_jump_refuses_thread_inside_patch() || !test_jump_reports_restore_and_flush_failures())
+         return 1;
+-#else
++#elif !VISE_TEST_LINUX64
+     std::puts("Windows x64 jump hook execution tests skipped");
+ #endif
+     std::puts("VISE jump hook tests passed");

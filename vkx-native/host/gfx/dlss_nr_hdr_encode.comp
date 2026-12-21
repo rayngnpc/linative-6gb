@@ -1,0 +1,93 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Converts RAGE's pre-HUD scene buffer into display-referred sRGB [0, 1] (`RGBA16F`) for NVIDIA DLSS 5 Neural
+// Rendering (nvngx_dlssnr.dll), while preserving HDR highlight headroom in an auxiliary R16F ratio map:
+//   - mode == 0 (HDR AP1 intermediate *0x147665c98, R11G11B10_FLOAT):
+//       linear AP1 (D60) -> live the title paper_white_scale/black_pt/contrast (nits) -> normalized by live paper white
+//       -> AP1 (D60) -> Bradford D65 -> Linear Rec.709 (D65) -> C1-continuous max-channel shoulder [0, 1) -> sRGB OETF.
+//       Stores `ratio = max_ch / max_ch_sdr >= 1.0` in u_dst_ratio so dlss_nr_hdr_decode.comp restores full HDR
+//       luminance without highlight clipping.
+//   - mode == 1 (sRGB-format display buffer whose Vulkan view hardware-decoded sRGB -> linear):
+//       linear Rec.709 [0, 1] -> sRGB OETF, ratio = 1.0.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D u_src;
+layout(set = 0, binding = 1, rgba16f) uniform writeonly image2D u_dst_sdr;
+layout(set = 0, binding = 2, r16f) uniform writeonly image2D u_dst_ratio;
+
+layout(push_constant) uniform NrHdrEncodePush {
+    uint dst_w;
+    uint dst_h;
+    int src_left;
+    int src_top;
+    uint mode; // 0 = HDR AP1 intermediate, 1 = linear-from-sRGB-view SDR
+    float peak_nits;
+    float black_pt;
+    float paper_white_scale;
+    float contrast; // g_gfxHdrPaperWhiteFraction (0x149162c74)
+}
+pc;
+
+vec3 linear_to_srgb(vec3 lin) {
+    vec3 c = clamp(lin, vec3(0.0), vec3(1.0));
+    vec3 lo = c * 12.92;
+    vec3 hi = 1.055 * pow(max(c, vec3(1e-7)), vec3(1.0 / 2.4)) - 0.055;
+    return mix(hi, lo, lessThanEqual(c, vec3(0.0031308)));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_w || gid.y >= pc.dst_h)
+        return;
+
+    ivec2 src_dim = textureSize(u_src, 0);
+    if (src_dim.x <= 0 || src_dim.y <= 0) {
+        imageStore(u_dst_sdr, ivec2(gid), vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(u_dst_ratio, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    ivec2 sp = clamp(ivec2(pc.src_left, pc.src_top) + ivec2(gid), ivec2(0), src_dim - ivec2(1));
+    vec3 rgb = texelFetch(u_src, sp, 0).rgb;
+    if (any(isnan(rgb)) || any(isinf(rgb)))
+        rgb = vec3(0.0);
+    rgb = max(rgb, vec3(0.0));
+
+    if (pc.mode != 0u) {
+        vec3 srgb = linear_to_srgb(rgb);
+        imageStore(u_dst_sdr, ivec2(gid), vec4(srgb, 1.0));
+        imageStore(u_dst_ratio, ivec2(gid), vec4(1.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    // 1. Live the title HDR luminance transform (matches shader 25526 / dlss_hdr_hudless.comp).
+    vec3 c_nits = max(vec3(0.0), pc.contrast * (pc.paper_white_scale * rgb - vec3(pc.black_pt)) + vec3(pc.black_pt));
+    float sdr_white = clamp(pc.black_pt + pc.contrast * max(pc.peak_nits - pc.black_pt, 80.0), 80.0, 500.0);
+    vec3 ap1 = c_nits / sdr_white;
+
+    // 2. AP1 (D60) -> Bradford D65 -> Linear Rec.709 (D65) (exact composite of shader 25526 matrices).
+    vec3 lin709 = vec3(
+        1.704780014 * ap1.r - 0.621691615 * ap1.g - 0.083245147 * ap1.b,
+        -0.130260072 * ap1.r + 1.140829094 * ap1.g - 0.010548775 * ap1.b,
+        -0.024009070 * ap1.r - 0.128999706 * ap1.g + 1.153248401 * ap1.b);
+    lin709 = max(lin709, vec3(0.0));
+
+    // 3. C1-continuous max-channel knee shoulder (knee = 0.75): leaves [0, 0.75] midtones/shadows untouched (ratio=1)
+    //    and maps [0.75, +inf) strictly into [0.75, 1.0) without clipping any channel.
+    float m = max(max(lin709.r, lin709.g), lin709.b);
+    float ratio = 1.0;
+    vec3 sdr_lin = lin709;
+    const float kKnee = 0.75;
+    if (m > kKnee) {
+        float over = m - kKnee;
+        float span = 1.0 - kKnee;
+        float m_sdr = kKnee + span * (over / (over + span));
+        ratio = clamp(m / max(m_sdr, 1e-5), 1.0, 65000.0);
+        sdr_lin = lin709 / ratio;
+    }
+
+    vec3 srgb = linear_to_srgb(sdr_lin);
+    imageStore(u_dst_sdr, ivec2(gid), vec4(srgb, 1.0));
+    imageStore(u_dst_ratio, ivec2(gid), vec4(ratio, 0.0, 0.0, 0.0));
+}

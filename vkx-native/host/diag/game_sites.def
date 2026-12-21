@@ -1,0 +1,16 @@
+// Places in the game whose meaning is known. A stop at one (a fault, or an int3 the game executes) is reported under
+// that site's event, not as a bare signal. Each row cites how it is known: read (from the code) or inferred.
+//
+//   SITE(address, event symbol, read|inferred, "evidence")
+SITE(0x142215c35, game_watchdog,       read, "areas/startup/q47-watchdog.md: 30 unchanged 1 s samples, then a write to address 0")
+SITE(0x142215c40, game_watchdog,       read, "areas/startup/q47-watchdog.md: the int3 after the watchdog's write")
+SITE(0x1423cf683, game_render_stall,   read, "areas/startup/q47-watchdog.md: the render-stall callback writes 0x4d8bd421 to address 0")
+SITE(0x142474606, game_gpu_failure,    read, "areas/startup/q47-watchdog.md: grcDevice_HandleGpuFailure breaks after a GPU-loss HRESULT")
+SITE(0x142473e88, game_rt_pool_assert, read, "grcRtPool_CommitGroup: int3 when the request exceeds [0x1475eaeb8] * 64 KiB")
+// Short sleeps a healthy game repeats for the whole run: the run monitor does not call a streak at one of these a stall.
+SITE(0x1443addeb, game_poll_periodic, read, "audMixerDevice_HelperThread (sub_1443adc40+0x1ab): Sleep, call r15, loop while [rsi+0x3cea9] & 1")
+SITE(0x141e951bb, game_poll_periodic, read, "sub_141e95040+0x17b: Sleep, then loop while [rsi+0x3ce99] & 1")
+SITE(0x143da3da9, game_poll_periodic, read, "netHardware_UpdateThread+0x49: Sleep(sub_14037bcd0()), loop while byte [0x146c32220]")
+SITE(0x1425a595c, game_poll_periodic, read, "audEngine_UpdateTick+0x1ac: the tick's pacing Sleep, then inc [0x14aa31c40]")
+SITE(0x1423cf729, game_poll_periodic, read, "renderThread_SyncFrame+0x89: Sleep(1) until sub_1423cb280(), every frame; a stuck frame is game_render_stall")
+SITE(0x143a1a214, game_poll_periodic, read, "Bink_PlaybackThread+0x94: Sleep(1) in the movie thread's frame loop, which then walks [0x14ab42e20..e28]")

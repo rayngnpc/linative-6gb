@@ -1,0 +1,68 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+
+// Exact inverse of dlss_nr_hdr_encode.comp after NVIDIA DLSS 5 Neural Rendering runs in display-referred sRGB [0, 1].
+// Operates in-place on u_work (RGBA16F) using a single imageLoad + imageStore per invocation (zero extra VRAM):
+//   - mode == 0 (HDR AP1 intermediate *0x147665c98):
+//       sRGB [0, 1] -> sRGB EOTF -> multiply by preserved HDR highlight ratio -> Linear Rec.709 (D65) -> Bradford D60
+//       -> Linear AP1 (D60) -> inverse paper_white_scale/black_pt/contrast -> ready for 1:1 blit back.
+//   - mode == 1 (sRGB-format display buffer):
+//       sRGB [0, 1] -> sRGB EOTF -> linear Rec.709 [0, 1] -> ready for hardware-sRGB blit back.
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D u_work;
+layout(set = 0, binding = 1) uniform texture2D u_src_ratio;
+
+layout(push_constant) uniform NrHdrDecodePush {
+    uint dst_w;
+    uint dst_h;
+    uint mode; // 0 = HDR AP1 intermediate, 1 = linear-for-sRGB-blit SDR
+    float peak_nits;
+    float black_pt;
+    float paper_white_scale;
+    float contrast; // g_gfxHdrPaperWhiteFraction (0x149162c74)
+}
+pc;
+
+vec3 srgb_to_linear(vec3 srgb) {
+    vec3 c = clamp(srgb, vec3(0.0), vec3(1.0));
+    vec3 lo = c / 12.92;
+    vec3 hi = pow(max((c + 0.055) / 1.055, vec3(1e-7)), vec3(2.4));
+    return mix(hi, lo, lessThanEqual(c, vec3(0.04045)));
+}
+
+void main() {
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.dst_w || gid.y >= pc.dst_h)
+        return;
+
+    ivec2 p = ivec2(gid);
+    vec3 srgb = imageLoad(u_work, p).rgb;
+    if (any(isnan(srgb)) || any(isinf(srgb)))
+        srgb = vec3(0.0);
+    vec3 lin709 = srgb_to_linear(srgb);
+
+    if (pc.mode != 0u) {
+        imageStore(u_work, p, vec4(lin709, 1.0));
+        return;
+    }
+
+    float ratio = texelFetch(u_src_ratio, p, 0).r;
+    if (isnan(ratio) || isinf(ratio) || ratio < 1.0)
+        ratio = 1.0;
+    lin709 *= ratio;
+
+    // Exact inverse of AP1_D60 -> Rec709_D65 (round-trip error < 1e-6).
+    vec3 ap1 = vec3(
+        0.613194959 * lin709.r + 0.339515019 * lin709.g + 0.047367915 * lin709.b,
+        0.070205365 * lin709.r + 0.916334495 * lin709.g + 0.013449368 * lin709.b,
+        0.020618899 * lin709.r + 0.109567306 * lin709.g + 0.869606429 * lin709.b);
+    ap1 = max(ap1, vec3(0.0));
+
+    float sdr_white = clamp(pc.black_pt + pc.contrast * max(pc.peak_nits - pc.black_pt, 80.0), 80.0, 500.0);
+    vec3 c_nits = ap1 * sdr_white;
+    vec3 rgb_ap1 =
+        ((c_nits - vec3(pc.black_pt)) / max(pc.contrast, 1e-5) + vec3(pc.black_pt)) / max(pc.paper_white_scale, 1e-5);
+    rgb_ap1 = clamp(rgb_ap1, vec3(0.0), vec3(65000.0));
+    imageStore(u_work, p, vec4(rgb_ap1, 1.0));
+}

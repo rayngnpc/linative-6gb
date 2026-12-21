@@ -1,0 +1,233 @@
+# Card policy: every default, limit and note that depends on the graphics card.
+#
+# The launcher reads this file (card_policy.py) and the runner carries it (nativ64-vkx
+# card_policy.rs, include_str!). Change a per-card decision here, nowhere else.
+#
+# One rule per section. Keys:
+#   vendor        nvidia, amd or intel (required)
+#   geforce       GeForce RTX series the rule is for: 30 40 50 (a concrete model: never an RTX 4000 workstation card)
+#   radeon        Radeon RX generations the rule is for: 9 is the RX 9000 series
+#                 (neither key: every card of the vendor)
+#   kind          fixed    always applied; the player cannot change it
+#                 default  what Auto picks; the player can choose another value
+#                 only     values or switches offered only on matching cards
+#                 note     a line the Play page shows for matching cards
+#                 engine   done inside vkx itself: listed here, applied there
+#   settings      VAR=value, one per line. For "only": the values offered (* is any value but off)
+#   switches      switches offered only on matching cards, one per line; a trailing * is a prefix
+#   elsewhere     off or unset: what other cards get for the rule's settings and switches
+#   when          VAR=value: a default that applies only next to that value
+#   min_vram_mib  a default that applies only with at least this much video memory
+#   why           one sentence for players
+#   evidence      where the rule comes from (developers)
+#
+# A default's value comes from the first matching rule that sets it.
+
+[rtx30-40-safe-vulkan-paths]
+vendor = nvidia
+geforce = 30 40
+kind = fixed
+settings = NATIV64_VKX_PROVEN_PATHS=on
+why = Always on for GeForce RTX 30 and 40 series, which need these paths to run some translated shaders reliably.
+evidence = issue 6 (RTX 4090 black at the first screen), RTX 3060 runs 2026-12-13; vkx ABI 0.38 bit 25
+
+[rtx30-40-hdr-sdr]
+vendor = nvidia
+geforce = 30 40
+kind = default
+settings = NATIV64_VKX_HDR=off
+why = HDR on Auto uses SDR on GeForce RTX 30 and 40 series; choose On to request HDR.
+evidence = HDR output on RTX 30/40 untested; the runner's former rtx_compatibility default
+
+[rtx30-40-alpha]
+vendor = nvidia
+geforce = 30 40
+kind = note
+why = RTX 30/40 support is alpha. Use a normal profile for play or RTX 30/40 diagnostics to report a problem.
+
+[radeon-note]
+vendor = amd
+kind = note
+why = AMD: use Mesa RADV and Translated shaders. Run Prepare after switching cards.
+
+[custom-shaders-rtx50]
+vendor = nvidia
+geforce = 50
+kind = only
+settings = NATIV64_VKX_SHADERS=*
+elsewhere = off
+why = A custom shader folder requires a GeForce RTX 50-series card.
+evidence = custom shaders were built and tested on the RTX 5090 only (user, 2026-12-11)
+
+[custom-shader-switches-rtx50]
+vendor = nvidia
+geforce = 50
+kind = only
+switches =
+    NATIV64_VKX_CUSTOM_SCOPE
+    NATIV64_VKX_HEAP_WATCH
+elsewhere = unset
+why = These options only apply to custom shaders, which require a GeForce RTX 50-series card.
+
+[dlss-fg-rtx40]
+vendor = nvidia
+geforce = 40
+kind = only
+settings = NATIV64_VKX_DLSS_FG=2x
+elsewhere = off
+why = DLSS frame generation needs RTX 40 or 50 series for 2x and RTX 50 for higher modes.
+
+[dlss-fg-rtx50]
+vendor = nvidia
+geforce = 50
+kind = only
+settings = NATIV64_VKX_DLSS_FG=2x 3x 4x 5x 6x
+elsewhere = off
+why = DLSS frame generation needs RTX 40 or 50 series for 2x and RTX 50 for higher modes.
+
+[dlss-rr-rtx50]
+vendor = nvidia
+geforce = 50
+kind = default
+settings =
+    NATIV64_VKX_DLSS_RR=on
+    NATIV64_VKX_DLSS_RR_PRETRANSP=on
+when = NATIV64_VKX_UPSCALER=dlss
+min_vram_mib = 11000
+why = Auto adds DLSS ray reconstruction on GeForce RTX 50 cards with 12 GB or more when it picks DLSS.
+evidence = ray reconstruction costs video memory and is proven on RTX 50 only
+
+[preset-medium-rtx30-12gb]
+vendor = nvidia
+geforce = 30
+kind = default
+settings =
+    NATIV64_VKX_PRESET=medium
+min_vram_mib = 11000
+why = Auto gives GeForce RTX 30 cards with 12 GB or more at least the Medium preset.
+evidence = bench RTX 3060 12 GB, Medium: 21.2 fps at 1920x1080 output, 12.5 fps at the preset's own 3840x2160; Auto's Screen draws at the screen's size since nativ64 6c016e5
+
+[upscaler-nvidia]
+vendor = nvidia
+kind = default
+settings = NATIV64_VKX_UPSCALER=dlss
+why = Auto uses DLSS on NVIDIA cards when the runner has no XeSS.
+
+[upscaler-rx9000]
+vendor = amd
+radeon = 9
+kind = default
+settings = NATIV64_VKX_UPSCALER=fsr4
+why = Auto uses FSR 4 on Radeon RX 9000 cards when the runner has no XeSS.
+
+[upscaler-radeon]
+vendor = amd
+kind = default
+settings = NATIV64_VKX_UPSCALER=fsr
+why = Auto uses FSR 3.1 on other Radeon cards when the runner has no XeSS.
+
+[dlss-nvidia]
+vendor = nvidia
+kind = only
+settings = NATIV64_VKX_UPSCALER=dlss 1
+elsewhere = off
+why = DLSS needs an NVIDIA card.
+
+[nvidia-only-off]
+vendor = nvidia
+kind = only
+switches =
+    NATIV64_VKX_DLSS_FG
+    NATIV64_VKX_DLSS_RR
+    NATIV64_VKX_DLSS_RR_PRETRANSP
+    NATIV64_VKX_DLSS_NR
+    NATIV64_VKX_DLSS_COMPUTE
+    NATIV64_VKX_FAULT_CHECKPOINTS
+elsewhere = off
+why = DLSS features and NVIDIA's diagnostic checkpoints need an NVIDIA card; saved choices stay for a switch back.
+
+[nvidia-only-unset]
+vendor = nvidia
+kind = only
+switches =
+    NATIV64_VKX_REFLEX
+    NATIV64_VKX_DLSS_PRESET
+    NATIV64_VKX_DLSS_PATH
+    NATIV64_VKX_DLSS_NR_DLL
+    NVPRESENT_ENABLE_SMOOTH_MOTION
+elsewhere = unset
+why = Reflex, the DLSS files and Smooth Motion need an NVIDIA card.
+
+[nvidia-driver-variables]
+vendor = nvidia
+kind = only
+switches =
+    NVPRESENT_*
+    __GL_*
+elsewhere = unset
+why = These are variables of NVIDIA's driver; other cards ignore them.
+
+[radeon-anti-lag]
+vendor = amd
+kind = only
+switches = NATIV64_VKX_ANTI_LAG
+elsewhere = unset
+why = Anti-Lag is AMD's latency reduction and needs a Radeon card.
+
+[radeon-checks]
+vendor = amd
+kind = only
+switches =
+    NATIV64_VKX_AMDGPU_STEER
+    NATIV64_VKX_CARRY_GUARD
+elsewhere = unset
+why = These read the amdgpu kernel driver and guard a bug in Mesa's AMD shader compiler, so they only apply to Radeon cards.
+
+[anr-radeon]
+vendor = amd
+kind = only
+settings = NATIV64_VKX_MOTION_FG=anr anr3 anr4 anr5 anr6
+why = ANR frame generation runs on Radeon cards and GeForce RTX 30, 40 and 50 series.
+evidence = vkx rtx_compat::anr_supported matches the same cards
+
+[anr-geforce]
+vendor = nvidia
+geforce = 30 40 50
+kind = only
+settings = NATIV64_VKX_MOTION_FG=anr anr3 anr4 anr5 anr6
+why = ANR frame generation runs on Radeon cards and GeForce RTX 30, 40 and 50 series.
+evidence = vkx rtx_compat::anr_supported matches the same cards
+
+[radeon-frame-generation]
+vendor = amd
+kind = only
+settings = NATIV64_VKX_MOTION_FG=radeon
+why = Radeon frame generation needs a Radeon card.
+
+[d4r-radeon]
+vendor = amd
+kind = only
+settings = NATIV64_VKX_UPSCALER=d4r
+why = DLSS preset M via d4r is offered on Radeon cards.
+
+[vkx-rtx30-40]
+vendor = nvidia
+geforce = 30 40
+kind = engine
+why = vkx adjusts three translated shaders on GeForce RTX 30 and 40 series and keeps a system-memory copy of frame data when the card shows less than 1 GB of its memory to the CPU.
+evidence = vkx-native host/gfx/rtx_compat.h (affected, cache_kind vote fixes, host_twin)
+
+[examples]
+# GPU name = GeForce series (none: not a GeForce RTX 30, 40 or 50 model). Both matchers are tested on these.
+NVIDIA GeForce RTX 3060 = 30
+GeForce RTX 3050 = 30
+RTX 3040 = none
+RTX 4070 Laptop GPU = 40
+RTX 4070 Ti = 40
+RTX 4000 Ada Generation = none
+RTX 5060 Ti = 50
+RTX 5090D = 50
+RTX PRO 5000 Blackwell = none
+RTX 50900 = none
+3060 = none
+AMD Radeon RX 9070 XT = none

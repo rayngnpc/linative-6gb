@@ -1,0 +1,20 @@
+# Serial class: operations that move values between lanes or count them (S3 the pixel quad, S4 the convergent compute
+# form; design section 3). Each lowering dispatches by stage at its top (src/lower/lanes.cpp): pixel programs to
+# src/emit/quad.cpp; any other stage is refused until its form exists.
+# name	exactness
+# Decisions:
+# - In a pixel program the wave is one quad (lanes 0..3 the corners); the console's other lanes are never launched.
+#   A read of one gives what the hardware gives for an inactive lane (0, or no write), except inside a recognised
+#   whole-wave reduction, where every such lane holds the reduction's identity (quad.cpp `quad_window`).
+# - v_writelane / v_readlane at a constant lane past the quad are a spill: one per-invocation variable per (register,
+#   lane). A computed lane index is accepted only where it is the first set lane of a mask.
+# - s_bcnt1_i32_b32 and s_ff1_i32_b32 of a lane mask are lowered here (dispatched from U1's rows).
+s_wqm_b32	exact
+s_wqm_b64	exact
+s_bcnt1_i32_b64	exact
+s_ff1_i32_b64	exact
+ds_bpermute_b32	exact
+ds_swizzle_b32	exact
+v_permlanex16_b32	exact
+v_readlane_b32	exact
+v_writelane_b32	exact

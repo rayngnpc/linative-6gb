@@ -1,0 +1,9 @@
+# Serial class: vertex and pixel exports (design 5.7).
+# name	exactness
+# Decisions:
+# - Compared against the reference interpreter in the compute test shell (compute waves cannot export on hardware).
+# - A param writes every channel exported to the location of each element of its register; a param no element names
+#   (the compiler's dummy, or a clip or cull register) writes nothing. pos1-3: clip and cull distances, the register's
+#   channels in signature order. mrtz: the depth (DepthReplacing; DepthGreater/Less for SV_DepthGreater/LessEqual).
+#   null: nothing. mrtz and null have no compute-shell slot: tests/shells.py proves them on real pipelines.
+exp	exact

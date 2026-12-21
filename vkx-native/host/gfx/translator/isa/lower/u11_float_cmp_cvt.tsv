@@ -1,0 +1,56 @@
+# Family U11: float compares and float/int/half conversions (shares frozen float helpers in emit_state.h / src/emit/float.cpp).
+# name	exactness
+# Decisions:
+# - v_cvt_pkrtz_f16_f32 uses frozen pack_f16_rtz (exact bit-for-bit including NaN payloads today); plain form only.
+# - v_cvt_f16_f32 keeps the destination high half when not SDWA (confirmed on Radeon); f32 denormals flushed, f16 denormals kept.
+# - v_cvt_f32_f16 applies VOP3/SDWA neg and abs on f16 bit 15; accepts any f32 NaN per design section 6 rule 1.
+# - v_cmp_class_f32 classifies raw f32 bits without flushing denormals (confirmed on Radeon).
+# - v_cvt_pk_u8_f32 rounds to nearest even (RNE), clamps to [0, 255] with NaN -> 0, and inserts byte (src1 & 3) into src2.
+# - v_cvt_f32_f64 converts f64->f32 in 64-bit integer arithmetic (needs no shaderFloat64): RNE on the 24-bit normal
+#   significand then e32==0 flushed to signed zero (matches Radeon hardware; sim differs on 0x380fffffe0000000..0x380fffffefffffff).
+v_cvt_pkrtz_f16_f32	exact
+v_cvt_pk_u8_f32	exact
+v_cvt_f32_i32	exact
+v_cvt_f32_u32	exact
+v_cvt_u32_f32	exact
+v_cvt_i32_f32	exact
+v_cvt_f32_f16	exact
+v_cvt_f16_f32	exact
+v_cvt_f32_f64	exact
+v_cvt_f32_ubyte0	exact
+v_cvt_f32_ubyte1	exact
+v_cvt_f32_ubyte2	exact
+v_cvt_f32_ubyte3	exact
+v_cmp_f_f32	exact
+v_cmp_lt_f32	exact
+v_cmp_eq_f32	exact
+v_cmp_le_f32	exact
+v_cmp_gt_f32	exact
+v_cmp_lg_f32	exact
+v_cmp_ge_f32	exact
+v_cmp_o_f32	exact
+v_cmp_u_f32	exact
+v_cmp_nge_f32	exact
+v_cmp_nlg_f32	exact
+v_cmp_ngt_f32	exact
+v_cmp_nle_f32	exact
+v_cmp_neq_f32	exact
+v_cmp_nlt_f32	exact
+v_cmp_tru_f32	exact
+v_cmpx_f_f32	exact
+v_cmpx_lt_f32	exact
+v_cmpx_eq_f32	exact
+v_cmpx_le_f32	exact
+v_cmpx_gt_f32	exact
+v_cmpx_lg_f32	exact
+v_cmpx_ge_f32	exact
+v_cmpx_o_f32	exact
+v_cmpx_u_f32	exact
+v_cmpx_nge_f32	exact
+v_cmpx_nlg_f32	exact
+v_cmpx_ngt_f32	exact
+v_cmpx_nle_f32	exact
+v_cmpx_neq_f32	exact
+v_cmpx_nlt_f32	exact
+v_cmpx_tru_f32	exact
+v_cmp_class_f32	exact

@@ -1,0 +1,509 @@
+--- backend/vk/ffx_vk.cpp
++++ backend/vk/ffx_vk.cpp
+@@ -75,6 +75,8 @@
+ // Offset the binding of samplers to avoid collisions
+ constexpr uint32_t SAMPLER_BINDING_SHIFT = 320;
+
++VkImageView larpFsrBorrowedView(VkImage image);
++
+ typedef struct BackendContext_VK {
+
+     // store for resources and resourceViews
+@@ -100,6 +102,7 @@
+         VkMemoryPropertyFlags   memoryProperties;
+
+         bool                    undefined;
++        VkImageView             borrowedView; // owned by the recording HostList
+         bool                    dynamic;
+
+     } Resource;
+@@ -263,6 +266,8 @@
+     VkExtensionProperties*  extensionProperties = nullptr;
+ } BackendContext_VK;
+
++#include "frame_bindings.inl"
++
+ FFX_API size_t ffxGetScratchMemorySizeVK(VkPhysicalDevice physicalDevice, size_t maxContexts)
+ {
+     uint32_t numExtensions = 0;
+@@ -393,7 +398,7 @@
+     uint32_t bestCandidate = UINT32_MAX;
+
+     for (uint32_t i = 0; i < memProperties.memoryTypeCount; i++) {
+-        if ((memRequirements.memoryTypeBits & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & requestedProperties)) {
++        if ((memRequirements.memoryTypeBits & (1 << i)) && (memProperties.memoryTypes[i].propertyFlags & requestedProperties) == requestedProperties) {
+
+             // if just device-local memory is requested, make sure this is the invisible heap to prevent over-subscribing the local heap
+             if (requestedProperties == VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT && (memProperties.memoryTypes[i].propertyFlags & VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT))
+@@ -1198,6 +1203,9 @@
+     }
+     else
+     {
++        // The interop bracket orders the borrowed images. SR only ever samples inputs
++        // and stores to the output, in their initial layouts. Never barrier other mips.
++        if (ffxResource.borrowedView) return;
+         VkImage vkResource = ffxResource.imageResource;
+
+         FfxApiResourceState& curState   = backendContext->pResources[resource->internalIndex].currentState;
+@@ -1368,7 +1376,7 @@
+             // this is the real alignment
+             uniformBufferAlignment = memRequirements.alignment;
+
+-            VkMemoryPropertyFlags requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++            VkMemoryPropertyFlags requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+             allocInfo.sType           = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+             allocInfo.allocationSize  = uniformBufferSize;
+@@ -1376,7 +1384,7 @@
+
+             if (allocInfo.memoryTypeIndex == UINT32_MAX)
+             {
+-                requiredMemoryProperties  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++                requiredMemoryProperties  = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                 allocInfo.memoryTypeIndex = findMemoryTypeIndex(physicalDevice, memRequirements, requiredMemoryProperties, uniformBufferMemoryProperties);
+
+                 if (allocInfo.memoryTypeIndex == UINT32_MAX)
+@@ -1609,6 +1617,22 @@
+         resetBackendContext(backendContext);
+
+         new (&backendContext->uniformBufferMutex) std::mutex();
++        // DestroyBackendContextVK needs a published effect id. Until publication,
++        // unwind only successful calls; failed Vulkan output handles are unspecified.
++        struct Rollback {
++            BackendContext_VK& ctx;
++            enum { Mutex, Pool, Buffer, Memory, Mapped, Published } stage = Mutex;
++            ~Rollback() {
++                if (stage == Published) return;
++                auto& vk = ctx.vkFunctionTable;
++                if (stage >= Mapped) vk.vkUnmapMemory(ctx.device, ctx.uniformBufferMemory);
++                if (stage >= Buffer) vk.vkDestroyBuffer(ctx.device, ctx.uniformBuffer, nullptr);
++                if (stage >= Memory) vk.vkFreeMemory(ctx.device, ctx.uniformBufferMemory, nullptr);
++                if (stage >= Pool) vk.vkDestroyDescriptorPool(ctx.device, ctx.descriptorPool, nullptr);
++                ctx.uniformBufferMutex.~mutex();
++                resetBackendContext(&ctx);
++            }
++        } rollback{*backendContext};
+
+         // Map all of our pointers
+         uint32_t gpuJobDescArraySize   = FFX_ALIGN_UP(backendContext->maxEffectContexts * FFX_MAX_GPU_JOBS * sizeof(FfxGpuJobDescription), sizeof(uint32_t));
+@@ -1713,10 +1737,8 @@
+         backendContext->vkFunctionTable.vkCmdBeginDebugUtilsLabelEXT = (PFN_vkCmdBeginDebugUtilsLabelEXT)vkDeviceContext->vkDeviceProcAddr(backendContext->device, "vkCmdBeginDebugUtilsLabelEXT");
+         backendContext->vkFunctionTable.vkCmdEndDebugUtilsLabelEXT = (PFN_vkCmdEndDebugUtilsLabelEXT)vkDeviceContext->vkDeviceProcAddr(backendContext->device, "vkCmdEndDebugUtilsLabelEXT");
+
+-        // enumerate all the device extensions
++        // Use the portable FP32 path, not extensions advertised by the physical device.
+         backendContext->numDeviceExtensions = 0;
+-        vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, nullptr);
+-        vkEnumerateDeviceExtensionProperties(backendContext->physicalDevice, nullptr, &backendContext->numDeviceExtensions, backendContext->extensionProperties);
+
+         // create a global descriptor pool to hold all descriptors we'll need
+         VkDescriptorPoolCreateInfo descriptorPoolCreateInfo = {};
+@@ -1740,6 +1762,8 @@
+             return FFX_ERROR_BACKEND_API_ERROR;
+         }
+
++        rollback.stage = Rollback::Pool;
++
+         // set bindless resource view to base
+         backendContext->bindlessBase = (backendContext->maxEffectContexts * FFX_MAX_QUEUED_FRAMES * FFX_MAX_RESOURCE_COUNT * 2);
+
+@@ -1764,24 +1788,26 @@
+                 return FFX_ERROR_BACKEND_API_ERROR;
+             }
+
++            rollback.stage = Rollback::Buffer;
++
+             // allocate memory block for all uniform buffers
+             VkMemoryRequirements memRequirements = {};
+             backendContext->vkFunctionTable.vkGetBufferMemoryRequirements(backendContext->device, backendContext->uniformBuffer, &memRequirements);
+
+             // this is the real alignment
+-            backendContext->uniformBufferAlignment = memRequirements.alignment;
++            backendContext->uniformBufferAlignment = std::max(backendContext->uniformBufferAlignment, (size_t)memRequirements.alignment);
+
+-            VkMemoryPropertyFlags requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
++            VkMemoryPropertyFlags requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT | VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+
+             VkMemoryAllocateInfo allocInfo{};
+             allocInfo.sType          = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO;
+-            allocInfo.allocationSize = backendContext->uniformBufferSize;
++            allocInfo.allocationSize = memRequirements.size;
+             allocInfo.memoryTypeIndex =
+                 findMemoryTypeIndex(backendContext->physicalDevice, memRequirements, requiredMemoryProperties, backendContext->uniformBufferMemoryProperties);
+
+             if (allocInfo.memoryTypeIndex == UINT32_MAX)
+             {
+-                requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++                requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+                 allocInfo.memoryTypeIndex = findMemoryTypeIndex(
+                     backendContext->physicalDevice, memRequirements, requiredMemoryProperties, backendContext->uniformBufferMemoryProperties);
+
+@@ -1805,6 +1831,8 @@
+                 }
+             }
+
++            rollback.stage = Rollback::Memory;
++
+             // map the memory block
+             if (backendContext->vkFunctionTable.vkMapMemory(
+                     backendContext->device, backendContext->uniformBufferMemory, 0, backendContext->uniformBufferSize, 0, &backendContext->uniformBufferMem) !=
+@@ -1813,12 +1841,14 @@
+                 return FFX_ERROR_BACKEND_API_ERROR;
+             }
+
++            rollback.stage = Rollback::Mapped;
+             if (backendContext->vkFunctionTable.vkBindBufferMemory(
+                     backendContext->device, backendContext->uniformBuffer, backendContext->uniformBufferMemory, 0) != VK_SUCCESS)
+             {
+                 return FFX_ERROR_BACKEND_API_ERROR;
+             }
+         }
++        rollback.stage = Rollback::Published;
+     }
+
+     // Increment the ref count
+@@ -2269,6 +2299,7 @@
+         backendContext->device = VK_NULL_HANDLE;
+         backendContext->physicalDevice = VK_NULL_HANDLE;
+
++        backendContext->uniformBufferMutex.~mutex();
+         resetBackendContext(backendContext);
+     }
+
+@@ -2303,7 +2334,7 @@
+         break;
+     case FFX_HEAP_TYPE_UPLOAD:
+     case FFX_HEAP_TYPE_READBACK:
+-        requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT;
++        requiredMemoryProperties = VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT | VK_MEMORY_PROPERTY_HOST_COHERENT_BIT;
+         break;
+     default:
+         requiredMemoryProperties = VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT;
+@@ -2607,7 +2638,7 @@
+         uploadDesc.initialState = FFX_API_RESOURCE_STATE_GENERIC_READ;
+         uploadDesc.initData = createResourceDescription->initData;
+
+-        backendInterface->fpCreateResource(backendInterface, &uploadDesc, effectContextId, &copySrc);
++        FFX_VALIDATE(backendInterface->fpCreateResource(backendInterface, &uploadDesc, effectContextId, &copySrc));
+
+         FfxGpuJobDescription* copyJob = nullptr;
+         backendInterface->fpQueryNextGpuJobDesc(backendInterface, &copyJob);
+@@ -2909,103 +2940,22 @@
+
+     copyResourceState(backendResource, inFfxResource);
+
+-    // the first call of RegisterResource can be identified because
+-
+-
+-    //////////////////////////////////////////////////////////////////////////
+-    // Create SRVs and UAVs
+-    switch (backendResource->resourceDescription.type)
+-    {
+-    case FFX_API_RESOURCE_TYPE_BUFFER:
+-        break;
+-    case FFX_API_RESOURCE_TYPE_TEXTURE1D:
+-    case FFX_API_RESOURCE_TYPE_TEXTURE2D:
+-    case FFX_API_RESOURCE_TYPE_TEXTURE_CUBE:
+-    case FFX_API_RESOURCE_TYPE_TEXTURE3D:
+-    {
+-        FfxApiResourceType type = (FfxApiResourceType)backendResource->resourceDescription.type;
+-        VkImageViewCreateInfo imageViewCreateInfo = {};
+-        imageViewCreateInfo.sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO;
+-        imageViewCreateInfo.pNext = nullptr;
+-
+-        bool requestArrayView = FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_API_RESOURCE_USAGE_ARRAYVIEW);
+-
+-        switch (type)
+-        {
+-        case FFX_API_RESOURCE_TYPE_TEXTURE1D:
+-            imageViewCreateInfo.viewType = (backendResource->resourceDescription.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_1D_ARRAY : VK_IMAGE_VIEW_TYPE_1D;
+-            break;
+-        default:
+-        case FFX_API_RESOURCE_TYPE_TEXTURE2D:
+-            imageViewCreateInfo.viewType = (backendResource->resourceDescription.depth > 1 || requestArrayView) ? VK_IMAGE_VIEW_TYPE_2D_ARRAY : VK_IMAGE_VIEW_TYPE_2D;
+-            break;
+-        case FFX_API_RESOURCE_TYPE_TEXTURE_CUBE:
+-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_CUBE;
+-            break;
+-        case FFX_API_RESOURCE_TYPE_TEXTURE3D:
+-            imageViewCreateInfo.viewType = VK_IMAGE_VIEW_TYPE_3D;
+-            break;
+-        }
+-
+-        imageViewCreateInfo.image = backendResource->imageResource;
+-        imageViewCreateInfo.format = getVkFormatFromSurfaceFormatAndUsage((FfxApiSurfaceFormat)backendResource->resourceDescription.format, (FfxApiResourceUsage)backendResource->resourceDescription.usage);
+-        imageViewCreateInfo.components.r = VK_COMPONENT_SWIZZLE_IDENTITY;
+-        imageViewCreateInfo.components.g = VK_COMPONENT_SWIZZLE_IDENTITY;
+-        imageViewCreateInfo.components.b = VK_COMPONENT_SWIZZLE_IDENTITY;
+-        imageViewCreateInfo.components.a = VK_COMPONENT_SWIZZLE_IDENTITY;
+-        imageViewCreateInfo.subresourceRange.aspectMask = getImageAspect((FfxApiResourceUsage)backendResource->resourceDescription.usage);
+-        imageViewCreateInfo.subresourceRange.baseMipLevel = 0;
+-        imageViewCreateInfo.subresourceRange.levelCount = backendResource->resourceDescription.mipCount;
+-        imageViewCreateInfo.subresourceRange.baseArrayLayer = 0;
+-        imageViewCreateInfo.subresourceRange.layerCount = VK_REMAINING_ARRAY_LAYERS;
+-
+-        // create an image view containing all mip levels for use as an srv
+-        FFX_ASSERT(effectContext.nextDynamicResourceView[effectContext.frameIndex] > ((effectContext.frameIndex == 0) ? effectContext.nextStaticResourceView : getDynamicResourceViewsStartIndex(effectContextId, effectContext.frameIndex - 1)));
+-        backendResource->srvViewIndex = effectContext.nextDynamicResourceView[effectContext.frameIndex]--;
+-
+-        VkImageViewUsageCreateInfo imageViewUsageCreateInfo = {};
+-        addMutableViewForSRV(imageViewCreateInfo, imageViewUsageCreateInfo, backendResource->resourceDescription);
+-
+-        if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->srvViewIndex].imageView) != VK_SUCCESS) {
+-            return FFX_ERROR_BACKEND_API_ERROR;
+-        }
+-#ifdef _DEBUG
+-        setVKObjectName(backendContext->vkFunctionTable, backendContext->device, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)backendContext->pResourceViews[backendResource->srvViewIndex].imageView, backendResource->resourceName);
+-#endif
+-
+-        // create image views of individual mip levels for use as a uav
+-        if (FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_API_RESOURCE_USAGE_UAV))
+-        {
+-            const int32_t uavResourceViewCount = backendResource->resourceDescription.mipCount;
+-            FFX_ASSERT(effectContext.nextDynamicResourceView[effectContext.frameIndex] - uavResourceViewCount + 1 > ((effectContext.frameIndex == 0) ? effectContext.nextStaticResourceView : getDynamicResourceViewsStartIndex(effectContextId, effectContext.frameIndex - 1)));
+-            backendResource->uavViewIndex = effectContext.nextDynamicResourceView[effectContext.frameIndex] - uavResourceViewCount + 1;
+-            backendResource->uavViewCount = uavResourceViewCount;
+-
+-            imageViewCreateInfo.format = FFX_CONTAINS_FLAG(backendResource->resourceDescription.usage, FFX_API_RESOURCE_USAGE_DEPTHTARGET) ? VK_FORMAT_D32_SFLOAT : ffxGetVKUAVFormatFromSurfaceFormat((FfxApiSurfaceFormat)backendResource->resourceDescription.format);
+-            imageViewCreateInfo.pNext  = nullptr;
+-
+-            for (uint32_t mip = 0; mip < backendResource->resourceDescription.mipCount; ++mip)
+-            {
+-                imageViewCreateInfo.subresourceRange.levelCount = 1;
+-                imageViewCreateInfo.subresourceRange.baseMipLevel = mip;
++    backendResource->borrowedView = larpFsrBorrowedView(backendResource->imageResource);
++    if (backendResource->borrowedView) return FFX_OK;
+
+-                if (backendContext->vkFunctionTable.vkCreateImageView(backendContext->device, &imageViewCreateInfo, NULL, &backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView) != VK_SUCCESS) {
+-                    return FFX_ERROR_BACKEND_API_ERROR;
+-                }
+-#ifdef _DEBUG
+-                setVKObjectName(backendContext->vkFunctionTable, backendContext->device, VK_OBJECT_TYPE_IMAGE_VIEW, (uint64_t)backendContext->pResourceViews[backendResource->uavViewIndex + mip].imageView, backendResource->resourceName);
+-#endif
+-            }
+-            effectContext.nextDynamicResourceView[effectContext.frameIndex] -= uavResourceViewCount;
++    // SR's only other registrations are its three backend-owned shared images.
++    // Keep the dynamic tracking/barriers, but alias their permanent views. The
++    // SDK four-frame dynamic-view ring must never own an in-flight SR view.
++    for (uint32_t i = 1; i < effectContext.nextStaticResource; ++i) {
++        const auto& owner = backendContext->pResources[i];
++        if (owner.resourceDescription.type != FFX_API_RESOURCE_TYPE_BUFFER &&
++            owner.imageResource == backendResource->imageResource) {
++            backendResource->srvViewIndex = owner.srvViewIndex;
++            backendResource->uavViewIndex = owner.uavViewIndex;
++            return FFX_OK;
+         }
+-        break;
+     }
+-    default:
+-        FFX_ASSERT_MESSAGE(false, "FFXInterface: Vulkan: Unsupported resource view type creation requested.");
+-        break;
+-    }
+-
+-    return FFX_OK;
++    return FFX_ERROR_INVALID_ARGUMENT;
+ }
+
+ FfxApiResource GetResourceVK(FfxInterface* backendInterface, FfxResourceInternal inResource)
+@@ -3444,6 +3394,8 @@
+     FFX_ASSERT_MESSAGE(effectContext.nextPipelineLayout < (effectContextId * FFX_MAX_PASS_COUNT) + FFX_MAX_PASS_COUNT, "FFXInterface: Vulkan: Ran out of pipeline layouts. Please increase FFX_MAX_PASS_COUNT");
+     BackendContext_VK::PipelineLayout* pPipelineLayout = &backendContext->pPipelineLayouts[effectContext.nextPipelineLayout++];
+
++    outPipeline->rootSignature = reinterpret_cast<FfxRootSignature>(pPipelineLayout); // release partially created pipelines too
++
+     // Start by creating samplers
+     FFX_ASSERT(pipelineDescription->samplerCount <= FFX_MAX_SAMPLERS);
+     const size_t samplerCount = pipelineDescription->samplerCount;
+@@ -3837,6 +3789,7 @@
+
+     VkPipeline computePipeline = VK_NULL_HANDLE;
+     if (backendContext->vkFunctionTable.vkCreateComputePipelines(backendContext->device, nullptr, 1, &pipelineCreateInfo, nullptr, &computePipeline) != VK_SUCCESS) {
++        backendContext->vkFunctionTable.vkDestroyShaderModule(backendContext->device, shaderModule, nullptr);
+         return FFX_ERROR_BACKEND_API_ERROR;
+     }
+
+@@ -3883,7 +3836,8 @@
+
+         // Descriptor sets
+         for (uint32_t i = 0; i < FFX_MAX_QUEUED_FRAMES * MAX_PIPELINE_USAGE_PER_FRAME; i++) {
+-            backendContext->vkFunctionTable.vkFreeDescriptorSets(backendContext->device, backendContext->descriptorPool, 1, &pPipelineLayout->descriptorSets[i]);
++            if (pPipelineLayout->descriptorSets[i] != VK_NULL_HANDLE)
++                backendContext->vkFunctionTable.vkFreeDescriptorSets(backendContext->device, backendContext->descriptorPool, 1, &pPipelineLayout->descriptorSets[i]);
+             pPipelineLayout->descriptorSets[i] = VK_NULL_HANDLE;
+         }
+
+@@ -3942,6 +3896,9 @@
+ {
+     BackendContext_VK::PipelineLayout* pipelineLayout = reinterpret_cast<BackendContext_VK::PipelineLayout*>(job->computeJobDescriptor.pipeline->rootSignature);
+
++    VkDescriptorSet recordingDescriptorSet{};
++    FFX_VALIDATE(recordingSet(*backendContext, *pipelineLayout, recordingDescriptorSet));
++
+     // bind texture & buffer UAVs (note the binding order here MUST match the root signature mapping order from CreatePipeline!)
+     uint32_t               descriptorWriteIndex = 0;
+     VkWriteDescriptorSet   writeDescriptorSets[FFX_MAX_RESOURCE_COUNT];
+@@ -3980,7 +3937,7 @@
+
+         writeDescriptorSets[descriptorWriteIndex]                 = {};
+         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-        writeDescriptorSets[descriptorWriteIndex].dstSet          = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
++        writeDescriptorSets[descriptorWriteIndex].dstSet          = recordingDescriptorSet;
+         writeDescriptorSets[descriptorWriteIndex].descriptorCount = 1;
+         writeDescriptorSets[descriptorWriteIndex].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_IMAGE;
+         writeDescriptorSets[descriptorWriteIndex].pImageInfo      = &imageDescriptorInfos[imageDescriptorIndex];
+@@ -3989,7 +3946,7 @@
+
+         imageDescriptorInfos[imageDescriptorIndex]             = {};
+         imageDescriptorInfos[imageDescriptorIndex].imageLayout = VK_IMAGE_LAYOUT_GENERAL;
+-        imageDescriptorInfos[imageDescriptorIndex].imageView   = backendContext->pResourceViews[uavViewIndex].imageView;
++        imageDescriptorInfos[imageDescriptorIndex].imageView   = backendContext->pResources[resourceIndex].borrowedView ? backendContext->pResources[resourceIndex].borrowedView : backendContext->pResourceViews[uavViewIndex].imageView;
+
+         imageDescriptorIndex++;
+         descriptorWriteIndex++;
+@@ -4013,7 +3970,7 @@
+
+         writeDescriptorSets[descriptorWriteIndex] = {};
+         writeDescriptorSets[descriptorWriteIndex].sType = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-        writeDescriptorSets[descriptorWriteIndex].dstSet = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
++        writeDescriptorSets[descriptorWriteIndex].dstSet = recordingDescriptorSet;
+         writeDescriptorSets[descriptorWriteIndex].descriptorCount = 1;
+         writeDescriptorSets[descriptorWriteIndex].descriptorType = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+         writeDescriptorSets[descriptorWriteIndex].pBufferInfo = &bufferDescriptorInfos[bufferDescriptorIndex];
+@@ -4044,7 +4001,7 @@
+
+         writeDescriptorSets[descriptorWriteIndex]                 = {};
+         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-        writeDescriptorSets[descriptorWriteIndex].dstSet          = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
++        writeDescriptorSets[descriptorWriteIndex].dstSet          = recordingDescriptorSet;
+         writeDescriptorSets[descriptorWriteIndex].descriptorCount = 1;
+         writeDescriptorSets[descriptorWriteIndex].descriptorType  = VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE;
+         writeDescriptorSets[descriptorWriteIndex].pImageInfo      = &imageDescriptorInfos[imageDescriptorIndex];
+@@ -4056,7 +4013,7 @@
+
+         imageDescriptorInfos[imageDescriptorIndex]             = {};
+         imageDescriptorInfos[imageDescriptorIndex].imageLayout = VK_IMAGE_LAYOUT_SHADER_READ_ONLY_OPTIMAL;
+-        imageDescriptorInfos[imageDescriptorIndex].imageView   = backendContext->pResourceViews[srvViewIndex].imageView;
++        imageDescriptorInfos[imageDescriptorIndex].imageView   = backendContext->pResources[resourceIndex].borrowedView ? backendContext->pResources[resourceIndex].borrowedView : backendContext->pResourceViews[srvViewIndex].imageView;
+
+         imageDescriptorIndex++;
+         descriptorWriteIndex++;
+@@ -4080,7 +4037,7 @@
+
+         writeDescriptorSets[descriptorWriteIndex]                 = {};
+         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-        writeDescriptorSets[descriptorWriteIndex].dstSet          = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
++        writeDescriptorSets[descriptorWriteIndex].dstSet          = recordingDescriptorSet;
+         writeDescriptorSets[descriptorWriteIndex].descriptorCount = 1;
+         writeDescriptorSets[descriptorWriteIndex].descriptorType  = VK_DESCRIPTOR_TYPE_STORAGE_BUFFER;
+         writeDescriptorSets[descriptorWriteIndex].pBufferInfo     = &bufferDescriptorInfos[bufferDescriptorIndex];
+@@ -4104,6 +4061,2 @@
+-        // If we have a constant buffer allocator, use that, otherwise use the default backend allocator
+-        FfxApiConstantBufferAllocation allocation;
+-        if (s_fpConstantAllocator)
+-            allocation = s_fpConstantAllocator(job->computeJobDescriptor.cbs[currentRootConstantIndex].data, dataSize);
+-        else
+-            allocation = backendContext->FallbackConstantAllocator(job->computeJobDescriptor.cbs[currentRootConstantIndex].data, dataSize);
++        FfxApiConstantBufferAllocation allocation{};
++        FFX_VALIDATE(recordingConstants(*backendContext, job->computeJobDescriptor.cbs[currentRootConstantIndex].data, dataSize, allocation));
+@@ -4111,6 +4064,6 @@
+         writeDescriptorSets[descriptorWriteIndex]                 = {};
+         writeDescriptorSets[descriptorWriteIndex].sType           = VK_STRUCTURE_TYPE_WRITE_DESCRIPTOR_SET;
+-        writeDescriptorSets[descriptorWriteIndex].dstSet          = pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex];
++        writeDescriptorSets[descriptorWriteIndex].dstSet          = recordingDescriptorSet;
+         writeDescriptorSets[descriptorWriteIndex].descriptorCount = 1;
+         writeDescriptorSets[descriptorWriteIndex].descriptorType  = VK_DESCRIPTOR_TYPE_UNIFORM_BUFFER;
+         writeDescriptorSets[descriptorWriteIndex].pBufferInfo     = &bufferDescriptorInfos[bufferDescriptorIndex];
+@@ -4143,7 +4096,7 @@
+
+     // bind descriptor sets
+     {
+-        backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, 0, 1, &pipelineLayout->descriptorSets[pipelineLayout->descriptorSetIndex], 0, nullptr);
++        backendContext->vkFunctionTable.vkCmdBindDescriptorSets(vkCommandBuffer, VK_PIPELINE_BIND_POINT_COMPUTE, pipelineLayout->pipelineLayout, 0, 1, &recordingDescriptorSet, 0, nullptr);
+
+         BackendContext_VK::EffectContext& effectContext = backendContext->pEffectContexts[effectContextId];
+
+@@ -4173,9 +4126,7 @@
+     }
+
+     // move to another descriptor set for the next compute render job so that we don't overwrite descriptors in-use
+-    ++pipelineLayout->descriptorSetIndex;
+-    if (pipelineLayout->descriptorSetIndex >= (FFX_MAX_QUEUED_FRAMES * MAX_PIPELINE_USAGE_PER_FRAME))
+-        pipelineLayout->descriptorSetIndex = 0;
++
+
+     return FFX_OK;
+ }
+@@ -4395,6 +4346,7 @@
+         if (gpuJob->jobLabel[0]) {
+             endMarkerVK(backendContext, vkCommandBuffer);
+         }
++        if (errorCode != FFX_OK) break;
+     }
+
+     // check the execute function returned cleanly.
+--- upscalers/fsr3/internal/ffx_fsr3upscaler.cpp
++++ upscalers/fsr3/internal/ffx_fsr3upscaler.cpp
+@@ -882,15 +882,15 @@
+     const bool resetAccumulation = params->reset || context->firstExecution;
+     context->firstExecution = false;
+
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->color, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_COLOR]);
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->depth, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_DEPTH]);
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->motionVectors, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_MOTION_VECTORS]);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->color, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_COLOR]));
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->depth, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_DEPTH]));
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->motionVectors, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_MOTION_VECTORS]));
+
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->dilatedMotionVectors, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_MOTION_VECTORS]);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->dilatedMotionVectors, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_MOTION_VECTORS]));
+     context->uavResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_MOTION_VECTORS] = context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_MOTION_VECTORS];
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->dilatedDepth, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_DEPTH]);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->dilatedDepth, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_DEPTH]));
+     context->uavResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_DEPTH] = context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_DILATED_DEPTH];
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->reconstructedPrevNearestDepth, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_RECONSTRUCTED_PREVIOUS_NEAREST_DEPTH]);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->reconstructedPrevNearestDepth, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_RECONSTRUCTED_PREVIOUS_NEAREST_DEPTH]));
+     context->uavResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_RECONSTRUCTED_PREVIOUS_NEAREST_DEPTH] = context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_RECONSTRUCTED_PREVIOUS_NEAREST_DEPTH];
+
+     // if auto exposure is enabled use the auto exposure SRV, otherwise what the app sends.
+@@ -900,7 +900,7 @@
+         if (ffxFsr3UpscalerResourceIsNull(params->exposure)) {
+             context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_EXPOSURE] = context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_DEFAULT_EXPOSURE];
+         } else {
+-            context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->exposure, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_EXPOSURE]);
++            FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->exposure, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_EXPOSURE]));
+         }
+     }
+
+@@ -908,16 +908,16 @@
+         context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_REACTIVE_MASK] = context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_DEFAULT_REACTIVITY];
+     }
+     else {
+-        context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->reactive, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_REACTIVE_MASK]);
++        FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->reactive, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_REACTIVE_MASK]));
+     }
+
+     if (ffxFsr3UpscalerResourceIsNull(params->transparencyAndComposition)) {
+         context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_TRANSPARENCY_AND_COMPOSITION_MASK] = context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_DEFAULT_REACTIVITY];
+     } else {
+-        context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->transparencyAndComposition, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_TRANSPARENCY_AND_COMPOSITION_MASK]);
++        FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->transparencyAndComposition, context->effectContextId, &context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INPUT_TRANSPARENCY_AND_COMPOSITION_MASK]));
+     }
+
+-    context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->output, context->effectContextId, &context->uavResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_UPSCALED_OUTPUT]);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpRegisterResource(&context->contextDescription.backendInterface, &params->output, context->effectContextId, &context->uavResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_UPSCALED_OUTPUT]));
+     context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_ACCUMULATION] = context->srvResources[accumulationSrvResourceIndex];
+     context->srvResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_INTERNAL_UPSCALED_COLOR] = context->srvResources[upscaledColorSrvResourceIndex];
+     context->uavResources[FFX_FSR3UPSCALER_RESOURCE_IDENTIFIER_ACCUMULATION] = context->uavResources[accumulationUavResourceIndex];
+@@ -1178,10 +1178,10 @@
+     // Fsr3UpscalerMaxQueuedFrames must be an even number.
+     FFX_STATIC_ASSERT((FSR3UPSCALER_MAX_QUEUED_FRAMES & 1) == 0);
+
+-    context->contextDescription.backendInterface.fpExecuteGpuJobs(&context->contextDescription.backendInterface, commandList, context->effectContextId);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpExecuteGpuJobs(&context->contextDescription.backendInterface, commandList, context->effectContextId));
+
+     // release dynamic resources
+-    context->contextDescription.backendInterface.fpUnregisterResources(&context->contextDescription.backendInterface, commandList, context->effectContextId);
++    FFX_VALIDATE(context->contextDescription.backendInterface.fpUnregisterResources(&context->contextDescription.backendInterface, commandList, context->effectContextId));
+
+     return FFX_OK;
+ }

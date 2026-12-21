@@ -1,0 +1,56 @@
+#version 460
+// In-place sanitizer for linear HDR RGBA16F scene color fed into NVIDIA DLSS-RR / DLSS-SR.
+// Replaces NaN, +/-Inf, and negative HDR radiance values with 0.0 (and non-finite alpha with 1.0) so a single
+// corrupt shading pixel cannot poison DLSS temporal feedback or spatial filter pyramids.
+// Performs a conditional imageStore only when a pixel actually changes, so clean pixels incur zero write bandwidth.
+//
+// Each 16x8 workgroup (128 threads = 4 Blackwell warps) covers a 64x8 tile: each thread processes 4 pixels along X
+// strided by 16 (`x0 + k * 16`) so each iteration issues 16-pixel (128-byte) cache-line-coalesced image loads.
+
+layout(local_size_x = 16, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0, rgba16f) uniform image2D io_color;
+
+layout(push_constant) uniform PushConstants {
+    uint width;
+    uint height;
+} pc;
+
+void sanitize_pixel(ivec2 pix) {
+    vec4 c = imageLoad(io_color, pix);
+    uvec4 bits = floatBitsToUint(c);
+    bvec4 nonfinite = equal(bits & uvec4(0x7f800000u), uvec4(0x7f800000u));
+    bvec4 neg = lessThan(c, vec4(0.0));
+    bvec4 bad = bvec4(nonfinite.x || neg.x, nonfinite.y || neg.y, nonfinite.z || neg.z, nonfinite.w || neg.w);
+    if (any(bad)) {
+        vec4 out_c;
+        out_c.r = bad.x ? 0.0 : c.r;
+        out_c.g = bad.y ? 0.0 : c.g;
+        out_c.b = bad.z ? 0.0 : c.b;
+        out_c.a = nonfinite.w ? 1.0 : (neg.w ? 0.0 : c.a);
+        imageStore(io_color, pix, out_c);
+    }
+}
+
+void main() {
+    uint y = gl_GlobalInvocationID.y;
+    if (y >= pc.height)
+        return;
+
+    uint x0 = gl_WorkGroupID.x * 64u + gl_LocalInvocationID.x;
+    if (x0 >= pc.width)
+        return;
+    sanitize_pixel(ivec2(int(x0), int(y)));
+
+    uint x1 = x0 + 16u;
+    if (x1 < pc.width)
+        sanitize_pixel(ivec2(int(x1), int(y)));
+
+    uint x2 = x0 + 32u;
+    if (x2 < pc.width)
+        sanitize_pixel(ivec2(int(x2), int(y)));
+
+    uint x3 = x0 + 48u;
+    if (x3 < pc.width)
+        sanitize_pixel(ivec2(int(x3), int(y)));
+}

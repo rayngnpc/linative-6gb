@@ -1,0 +1,5 @@
+/build/
+/dist/
+/native-d3d12/winrs/
+target/
+__pycache__/

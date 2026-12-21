@@ -1,0 +1,244 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Unpacks the title's live deferred G-buffer and optional stochastic-reflection hit distance into
+// NVIDIA DLSS 4 Ray Reconstruction inputs:
+//   - binding 0: gbuf0 (*0x149188b40, MRT0, R8G8B8A8_UNORM_SRGB): rgb = diffuse albedo, a = 5-bit materialId
+//   - binding 1: gbuf1 (*0x149188b48, MRT1, R8G8B8A8_UNORM):      x = 1 - roughness, yzw = 24-bit octahedral normal
+//   - binding 2: gbuf2 (*0x149188b50, MRT2, R8G8B8A8_UNORM):      rgb = sqrt(1 - sqrt(1 - f0))
+//   - binding 3: depth (*0x147665bc0, D32S8 depth plane):         inverted infinite-far hardware depth (0 = sky)
+//   - binding 4: spec_hit (*0x14876e2d0, R32_FLOAT, optional):    signed specular ray hit distance (abs = meters)
+//
+// Outputs (all VK_IMAGE_LAYOUT_GENERAL, render resolution):
+//   - binding 5: out_diffuse_albedo    (RGBA16F): linear diffuse albedo
+//   - binding 6: out_specular_albedo   (RGBA16F): EnvBRDF-integrated linear specular albedo
+//   - binding 7: out_normals_roughness (RGBA16F): world-space normal (.xyz) + linear roughness (.w, Packed mode)
+//   - binding 8: out_specular_hit_dist (R16F):    linear specular hit distance in world meters (65504 = sky, 0 = none)
+
+layout(local_size_x = 8, local_size_y = 8, local_size_z = 1) in;
+
+layout(set = 0, binding = 0) uniform texture2D in_gbuf0;
+layout(set = 0, binding = 1) uniform texture2D in_gbuf1;
+layout(set = 0, binding = 2) uniform texture2D in_gbuf2;
+layout(set = 0, binding = 3) uniform texture2D in_depth;
+layout(set = 0, binding = 4) uniform texture2D in_spec_hit;
+
+layout(set = 0, binding = 5, rgba16f) uniform writeonly image2D out_diffuse_albedo;
+layout(set = 0, binding = 6, rgba16f) uniform writeonly image2D out_specular_albedo;
+layout(set = 0, binding = 7, rgba16f) uniform writeonly image2D out_normals_roughness;
+layout(set = 0, binding = 8, r16f) uniform writeonly image2D out_specular_hit_dist;
+
+layout(push_constant) uniform PushConstants {
+    uvec2 render_size;
+    uvec2 hit_size;
+    // bit 0: srgb decode gbuf0
+    // bit 1: has_spec_hit
+    // bit 2: has_camera_basis
+    // bit 3: sr_ray_seed_x (b17[+0x200] & 1)
+    // bit 4: sr_ray_seed_y (b17[+0x204] & 1)
+    uint flags;
+    float tan_half_fov_x;
+    float tan_half_fov_y;
+    float _pad0;
+    vec4 cam_right; // .xyz = camera +X in world space, .w = projection X offset (-w_sign * v2c_ox)
+    vec4 cam_up;    // .xyz = camera +Y in world space, .w = projection Y offset (-w_sign * v2c_oy)
+    vec4 cam_fwd;   // .xyz = true camera forward direction in world space (-Z_view for RH, +Z_view for LH)
+} pc;
+
+// Material id -> feature flags (read from PSPointLight_280504c2 #12023).
+// Bit 0x80 = constant dielectric f0 (0.046460956); bits 0x2c = monochrome specular (f0.xxx);
+// bit 0x400 = car paint (materialId 21=0x422, 22=0x622): gbuf2.gb holds flake UVs, so specular f0 is monochrome f0.xxx.
+const uint kMaterialFlags[32] = uint[32](
+    0x0u, 0x1u, 0x4u, 0x2u, 0x40u, 0x10u, 0x80u, 0x8u, 0x1000u, 0x200u, 0x4000u, 0x8000u, 0x18000u, 0x5u, 0x8001u,
+    0x18001u, 0x3u, 0x1001u, 0xcu, 0x2cu, 0xau, 0x422u, 0x622u, 0x240u, 0x8040u, 0x8200u, 0x21000u, 0x21010u,
+    0x40000u, 0x2020u, 0x0u, 0x0u);
+
+vec3 srgb_to_linear(vec3 c) {
+    vec3 lo = c / 12.92;
+    vec3 hi = pow((c + 0.055) / 1.055, vec3(2.4));
+    return mix(lo, hi, greaterThan(c, vec3(0.04045)));
+}
+
+// 24-bit (12+12) octahedral world-space normal decode (verified against PS_DeferredTextured 11417 & point_light.frag).
+vec3 decode_octahedral24(vec3 rgb) {
+    uvec3 b = uvec3(clamp(rgb, 0.0, 1.0) * 255.0 + 0.5);
+    uint bits = b.x | (b.y << 8u) | (b.z << 16u);
+    vec2 e = vec2(bits & 0xfffu, (bits >> 12u) & 0xfffu) * (2.0 / 4095.0) - 1.0;
+    vec3 n = vec3(e, 1.0 - abs(e.x) - abs(e.y));
+    float t = clamp(-n.z, 0.0, 1.0);
+    n.xy += mix(vec2(t), vec2(-t), greaterThanEqual(n.xy, vec2(0.0)));
+    float len2 = dot(n, n);
+    return len2 > 1e-12 ? n * inversesqrt(len2) : vec3(0.0, 0.0, 1.0);
+}
+
+// Karis / Lazarov analytical EnvBRDF approximation recommended by NVIDIA DLSS Ray Reconstruction spec.
+vec3 env_brdf_approx(vec3 f0, float roughness, float NoV) {
+    const vec4 c0 = vec4(-1.0, -0.0275, -0.572, 0.022);
+    const vec4 c1 = vec4(1.0, 0.0425, 1.04, -0.04);
+    vec4 r = roughness * c0 + c1;
+    float a004 = min(r.x * r.x, exp2(-9.28 * NoV)) * r.x + r.y;
+    vec2 AB = vec2(-1.04, 1.04) * a004 + r.zw;
+    float micro = clamp(50.0 * f0.g, 0.0, 1.0);
+    return clamp(f0 * AB.x + vec3(AB.y * micro), 0.0, 1.0);
+}
+
+// Exact full-res ray-origin pixel selected by CS_RayPrePass_Opaque (#24418 +0x0280..+0x030c) and
+// CS_UpscaleOpaque_Standard (#24455 +0x0544..+0x05cc) inside a 2x2 half-res cell.
+ivec2 sr_ray_origin_pixel(ivec2 hcell, uvec2 seed) {
+    uint bx = uint(hcell.x) * 2u;
+    uint by = uint(hcell.y) * 2u;
+    uint h1 = by * 0x19660du + 0x3c6ef35fu;
+    uint h0 = (h1 + bx) * 0x19660du + 0x3c6ef35fu;
+    h1 += h0 * 0x19660du;
+    h1 ^= (h1 >> 16u);
+    h0 = (h0 ^ (h0 >> 16u)) + h1 * 0x19660du;
+    h1 += h0 * 0x19660du;
+    uint ox = ((h0 ^ (h0 >> 16u)) + seed.x) & 1u;
+    uint oy = ((h1 ^ (h1 >> 16u)) + seed.y) & 1u;
+    return min(ivec2(bx + ox, by + oy), ivec2(pc.render_size) - ivec2(1));
+}
+
+uint material_id_at_alpha(float alpha) {
+    return uint(clamp(alpha, 0.0, 1.0) * 255.0 + 0.5) & 31u;
+}
+
+// An 8x8 output workgroup covers 4x4 half-res cells plus a two-cell halo on every side.
+// Fetch each distance once, including on a complete miss. Zero padding rejects out-of-image donors.
+shared float hit_tile[64];
+
+float find_hit(ivec2 pix, ivec2 hpix, int center, uvec2 seed, float depth, vec3 normal, uint material_id, int radius) {
+    float best_weight = 0.0;
+    float best_hit = 0.0;
+    for (int dy = -radius; dy <= radius; ++dy) {
+        // Scan the inner 3x3 in row order, then only the perimeter of the 5x5 on a miss.
+        int step_x = (radius == 2 && abs(dy) < 2) ? 4 : 1;
+        for (int dx = -radius; dx <= radius; dx += step_x) {
+            float mag = hit_tile[center + 8 * dy + dx];
+            if (!(mag > 0.0) || isinf(mag))
+                continue;
+            ivec2 n_orig = sr_ray_origin_pixel(hpix + ivec2(dx, dy), seed);
+            float n_depth = texelFetch(in_depth, n_orig, 0).r;
+            if (!(n_depth > 1e-7) || isinf(n_depth))
+                continue;
+            // For inverted infinite-far depth (d = near / z), |d1 - d2| / max(d1, d2) equals the exact
+            // scale-invariant relative linear depth difference |z1 - z2| / max(z1, z2).
+            float rel_depth = abs(depth - n_depth) / max(depth, n_depth);
+            if (!(rel_depth <= (radius == 1 ? 0.05 : 0.02)))
+                continue;
+            // Reject other materials on the outer ring before fetching and decoding a normal.
+            if (radius == 2 && material_id_at_alpha(texelFetch(in_gbuf0, n_orig, 0).a) != material_id)
+                continue;
+            vec3 n_normal = decode_octahedral24(texelFetch(in_gbuf1, n_orig, 0).yzw);
+            float ndot = dot(normal, n_normal);
+            if (!(ndot >= (radius == 1 ? 0.85 : 0.95)))
+                continue;
+            ivec2 dp = n_orig - pix;
+            float dist2 = float(dp.x * dp.x + dp.y * dp.y);
+            float w = (ndot * (1.0 - rel_depth * 10.0)) / (1.0 + dist2 * 0.25);
+            if (dx == 0 && dy == 0)
+                w *= 1.5;
+            if (w > best_weight) {
+                best_weight = w;
+                best_hit = mag;
+            }
+        }
+    }
+    return clamp(best_hit, 0.0, 65504.0);
+}
+
+void main() {
+    bool has_hit = (pc.flags & 2u) != 0u && pc.hit_size.x > 0u && pc.hit_size.y > 0u;
+    bool half_res = has_hit && (pc.hit_size.x < pc.render_size.x || pc.hit_size.y < pc.render_size.y);
+    ivec2 hmax = ivec2(pc.hit_size) - ivec2(1);
+    ivec2 tile_base = min(ivec2(gl_WorkGroupID.xy) * 4, hmax) - ivec2(2);
+    if (half_res) {
+        // Uniform across the workgroup. Edge lanes and sky pixels must participate before returning.
+        ivec2 cell = tile_base + ivec2(gl_LocalInvocationID.xy);
+        float mag = 0.0;
+        if (cell.x >= 0 && cell.y >= 0 && cell.x <= hmax.x && cell.y <= hmax.y)
+            mag = abs(texelFetch(in_spec_hit, cell, 0).r);
+        hit_tile[gl_LocalInvocationIndex] = mag;
+        barrier();
+    }
+
+    uvec2 gid = gl_GlobalInvocationID.xy;
+    if (gid.x >= pc.render_size.x || gid.y >= pc.render_size.y)
+        return;
+
+    ivec2 pix = ivec2(gid);
+    float depth = texelFetch(in_depth, pix, 0).r;
+
+    // Sky / background pixel (inverted infinite-far depth == 0.0): match NVIDIA DLSS-RR Integration Guide
+    // §3.4.1 (diffuse 0.5), §3.4.2 (specular 0.0), §3.4.3 (normal 0,0,0), §3.4.4 (roughness 0.0), §3.4.9 (FP16_MAX).
+    if (depth <= 1e-7) {
+        imageStore(out_diffuse_albedo, pix, vec4(0.5, 0.5, 0.5, 1.0));
+        imageStore(out_specular_albedo, pix, vec4(0.0, 0.0, 0.0, 1.0));
+        imageStore(out_normals_roughness, pix, vec4(0.0, 0.0, 0.0, 0.0));
+        imageStore(out_specular_hit_dist, pix, vec4(65504.0, 0.0, 0.0, 0.0));
+        return;
+    }
+
+    vec4 g0 = texelFetch(in_gbuf0, pix, 0);
+    vec4 g1 = texelFetch(in_gbuf1, pix, 0);
+    vec4 g2 = texelFetch(in_gbuf2, pix, 0);
+
+    vec3 diffuse_albedo = clamp(g0.rgb, 0.0, 1.0);
+    if ((pc.flags & 1u) != 0u) {
+        diffuse_albedo = srgb_to_linear(diffuse_albedo);
+    }
+
+    uint material_id = material_id_at_alpha(g0.a);
+    uint mat_flags = kMaterialFlags[material_id];
+
+    float roughness = clamp(1.0 - g1.x, 0.0, 1.0);
+    vec3 normal = decode_octahedral24(g1.yzw);
+
+    // Exact inverse of the title's MRT2 specular encode: s = sqrt(1 - sqrt(1 - f0)) => f0 = s^2 * (2 - s^2).
+    vec3 s2 = clamp(g2.rgb, 0.0, 1.0);
+    s2 = s2 * s2;
+    vec3 f0 = s2 * (2.0 - s2);
+    if ((mat_flags & 0x80u) != 0u) {
+        f0 = vec3(0.046460956);
+    } else if ((mat_flags & 0x2cu) == 0x2cu || (mat_flags & 0x400u) != 0u) {
+        // Monochrome specular materials (0x2c) and car paint (0x400, materialId 21=0x422 / 22=0x622 where gbuf2.gb
+        // stores flake UV coordinates instead of green/blue specular reflectance; verified in PSPointLight #12023).
+        f0 = vec3(f0.x);
+    }
+
+    float NoV = 0.5;
+    if ((pc.flags & 4u) != 0u) {
+        vec2 uv = (vec2(gid) + 0.5) / vec2(pc.render_size);
+        vec2 ndc = vec2(uv.x * 2.0 - 1.0, 1.0 - uv.y * 2.0);
+        vec3 ray_world = normalize(pc.cam_fwd.xyz +
+                                   (ndc.x + pc.cam_right.w) * pc.tan_half_fov_x * pc.cam_right.xyz +
+                                   (ndc.y + pc.cam_up.w) * pc.tan_half_fov_y * pc.cam_up.xyz);
+        NoV = clamp(dot(normal, -ray_world), 0.001, 1.0);
+    }
+
+    vec3 specular_albedo = env_brdf_approx(f0, roughness, NoV);
+
+    imageStore(out_diffuse_albedo, pix, vec4(diffuse_albedo, 1.0));
+    imageStore(out_specular_albedo, pix, vec4(specular_albedo, 1.0));
+    imageStore(out_normals_roughness, pix, vec4(normal, roughness));
+
+    float hit_dist = 0.0;
+    if (half_res) {
+        // Half-resolution sr_tracing hit distance: each 2x2 full-res cell traced one seeded primary pixel.
+        // Preserve that pixel's own ray even on a miss. Only untraced pixels can borrow a nearby hit.
+        uvec2 seed = uvec2((pc.flags >> 3u) & 1u, (pc.flags >> 4u) & 1u);
+        ivec2 hpix = min(pix >> 1, hmax);
+        ivec2 local_cell = hpix - tile_base; // Both components are in [2, 5], even for cropped hit buffers.
+        int center = local_cell.y * 8 + local_cell.x;
+        if (pix == sr_ray_origin_pixel(hpix, seed)) {
+            float mag = hit_tile[center];
+            hit_dist = (mag > 0.0) ? clamp(mag, 0.0, 65504.0) : 0.0;
+        } else {
+            hit_dist = find_hit(pix, hpix, center, seed, depth, normal, material_id, 1);
+            if (hit_dist == 0.0)
+                hit_dist = find_hit(pix, hpix, center, seed, depth, normal, material_id, 2);
+        }
+    } else if (has_hit) {
+        float mag = abs(texelFetch(in_spec_hit, pix, 0).r);
+        hit_dist = (mag > 0.0) ? clamp(mag, 0.0, 65504.0) : 0.0;
+    }
+    imageStore(out_specular_hit_dist, pix, vec4(hit_dist, 0.0, 0.0, 0.0));
+}

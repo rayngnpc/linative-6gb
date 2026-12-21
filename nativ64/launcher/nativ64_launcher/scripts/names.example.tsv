@@ -1,0 +1,5 @@
+# Example of a name file with names of our own. One entry per line: NAME, then the id.
+# Load your own file the same way; its names are yours, nothing is shipped from a public list.
+# The ids are the catalogue ids of two natives that nativ64 uses itself.
+my_player_ped      0x6471f11ff69d8a77
+my_entity_exists   0xd1f0e9882bd42914

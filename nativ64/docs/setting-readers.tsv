@@ -1,0 +1,197 @@
+kind	name	reader
+switch	card	launcher/nativ64_launcher/compose.py:223
+switch	NATIV64_VKX_UPSCALER	crates/nativ64-vkx/src/settings.rs:476,532,1174
+switch	NATIV64_VKX_RESOLUTION	crates/nativ64-vkx/src/settings.rs:604,1280,1281
+switch	NATIV64_VKX_HUD_PLACEMENT	crates/nativ64-vkx/src/settings.rs:843,1571
+switch	NATIV64_VKX_FRAME_RATE	crates/nativ64-vkx/src/settings.rs:778,1264,1267
+switch	NATIV64_VKX_UPSCALER_SCALE	crates/nativ64-vkx/src/settings.rs:477,534,553
+switch	NATIV64_VKX_DLSS_PRESET	crates/nativ64-vkx/src/settings.rs:595,599,1415
+switch	NATIV64_VKX_DLSS_PATH	crates/nativ64-vkx/src/device.rs:223; crates/nativ64-vkx/src/settings.rs:539,1232,1246
+switch	NATIV64_WINDOW	crates/nativ64-gpu/src/wsi/wayland.rs:276; crates/nativ64-gpu/src/wsi/x11.rs:126; crates/nativ64-loader/src/bin/nativ64-run.rs:68
+switch	NATIV64_OUTPUT	crates/nativ64-gpu/src/wsi/wayland.rs:975; crates/nativ64-gpu/src/wsi/x11.rs:136; crates/nativ64-vkx/src/settings.rs:525,1706,1709
+switch	NATIV64_WINDOW_SIZE	crates/nativ64-gpu/src/wsi/wayland.rs:281; crates/nativ64-gpu/src/wsi/x11.rs:127; crates/nativ64-vkx/src/settings.rs:522,1628,1708
+switch	NATIV64_VKX_HUD	crates/nativ64-vkx/src/settings.rs:830,1683,1698
+switch	NATIV64_VKX_HUD_CORNER	crates/nativ64-vkx/src/settings.rs:831,1684,1698
+switch	NATIV64_VKX_HUD_TRANSPARENCY	crates/nativ64-vkx/src/settings.rs:832,1685,1691
+switch	NATIV64_VKX_BUILD_NOTICE	crates/nativ64-vkx/src/settings.rs:838,1686
+switch	NVPRESENT_ENABLE_SMOOTH_MOTION	/usr/share/vulkan/implicit_layer.d/nvidia_layers.json:32
+switch	NATIV64_CONSOLE_MODE	crates/nativ64/src/api_ms_win_core_registry.rs:50
+switch	NATIV64_PAD	crates/nativ64-gpu/src/wsi/wayland.rs:2342; crates/nativ64/src/gameinput.rs:1554; crates/nativ64/src/gameinput/haptics.rs:119
+switch	NATIV64_PAD_PREFERRED	crates/nativ64/src/gameinput/host.rs:44
+switch	NATIV64_VKX_MNK	crates/nativ64-title/src/hooks/mod.rs:97
+switch	NATIV64_VKX_PROMPTS	crates/nativ64-title/src/hooks/mod.rs:66
+switch	NATIV64_CONTROLS	crates/nativ64-gpu/src/wsi/wayland.rs:2344; crates/nativ64/src/gameinput/bindings.rs:346,498,499
+switch	NATIV64_CONTROLS_INI	crates/nativ64-gpu/src/wsi/wayland.rs:2345; crates/nativ64/src/gameinput/bindings.rs:347,503,507
+switch	NATIV64_MOUSE_DEADZONE	crates/nativ64/src/gameinput.rs:374,2336,2338
+switch	NATIV64_MOUSE_INVERT_Y	crates/nativ64/src/gameinput.rs:386,2336,2344; crates/nativ64/src/gameinput/mnk.rs:112; crates/nativ64-title/src/hooks/mousehook.rs:64
+switch	NATIV64_WHEEL_INVERT	crates/nativ64/src/gameinput.rs:388
+switch	NATIV64_CHEATS	crates/nativ64-title/src/hooks/mod.rs:260
+switch	NATIV64_WEATHER	crates/nativ64-title/src/hle/cheats/script.rs:127; crates/nativ64-title/src/hooks/mod.rs:127
+switch	NATIV64_RUMBLE	crates/nativ64/src/gameinput/rumble.rs:216
+switch	NATIV64_DS_TRIGGERS	crates/nativ64/src/gameinput/pad_effects.rs:57
+switch	NATIV64_DS_LIGHTBAR	crates/nativ64/src/gameinput/pad_effects.rs:58; crates/nativ64/src/gameinput/playstation.rs:479
+switch	NATIV64_DS_HAPTICS	crates/nativ64/src/gameinput/haptics.rs:120
+switch	NATIV64_DS_SPEAKER	crates/nativ64/src/gameinput/pad_speaker.rs:55
+switch	NATIV64_DS_NOTCH	crates/nativ64/src/gameinput/vehicle_notch.rs:47
+switch	NATIV64_AUDIO_BUFFER_MS	crates/nativ64/src/audio_out.rs:47
+switch	NATIV64_AUDIO_DIAGNOSTICS	crates/nativ64/src/audio_out.rs:659
+switch	NATIV64_DSP	crates/nativ64/src/chad.rs:81
+switch	NATIV64_VKX_DSP_CONVOLVE	crates/nativ64-title/src/dsp.rs:33
+switch	NATIV64_VKX_DSP_GAIN	crates/nativ64-title/src/dsp.rs:45
+switch	hang-watch	launcher/nativ64_launcher/runs.py:151
+switch	NATIV64_APU_MAP_ONE_ARG	crates/nativ64/src/acphal.rs:133
+switch	NATIV64_XAPU_WORKER	crates/nativ64/src/xapu.rs:163
+switch	NATIV64_THREAD_AFFINITY	crates/nativ64/src/console.rs:239; crates/nativ64/src/handles/threads.rs:632,966
+switch	NATIV64_CPU_LIMIT	crates/nativ64/src/api_ms_win_core_sysinfo.rs:130,284
+switch	NATIV64_TITLE_FIXES	crates/nativ64-title/src/hooks/titlefixes.rs:343,348
+switch	NATIV64_THREAD_PRIORITY	crates/nativ64/src/handles/threads.rs:385
+switch	NATIV64_STORAGE_LOW_PRIORITY	crates/nativ64/src/handles/threads.rs:488; crates/nativ64-gpu/src/xcrdapi.rs:911
+switch	owner-durables	launcher/nativ64_launcher/compose.py
+switch	NATIV64_VKX_VIGNETTE	crates/nativ64-vkx/src/settings.rs:613,1719
+switch	NATIV64_VKX_DEPTH_OF_FIELD	crates/nativ64-vkx/src/settings.rs:614,1719,1722
+switch	NATIV64_VKX_HEAT_HAZE	crates/nativ64-vkx/src/settings.rs:615,1720,1722
+switch	NATIV64_VKX_HDR	crates/nativ64-vkx/src/settings.rs:856,1804,1808; crates/nativ64-title/src/hooks/hdr_hold.rs:63
+switch	NATIV64_VKX_VSYNC	crates/nativ64-vkx/src/settings.rs:857,1981,1983
+switch	NATIV64_VKX_INTERFACE_PLANE	crates/nativ64-vkx/src/settings.rs:840,1595,1601
+switch	NATIV64_VKX_PRESET	crates/nativ64-vkx/src/settings.rs:618,1637,1673
+switch	NATIV64_VKX_MOTION_FG	crates/nativ64-vkx/src/settings.rs:653,654,659
+switch	NATIV64_VKX_ANTI_LAG	crates/nativ64-vkx/src/settings.rs:643,1509
+switch	NATIV64_VKX_REFLEX	crates/nativ64-vkx/src/settings.rs:644,1772
+switch	NATIV64_VKX_DLSS_FG	crates/nativ64-vkx/src/settings.rs:453,619,1200
+switch	NATIV64_VKX_FG_PACING	crates/nativ64-vkx/src/settings.rs:678,1480,1772
+switch	NATIV64_VKX_FG_CUT_HOLD	crates/nativ64-vkx/src/settings.rs:449,1191,1192
+switch	NATIV64_VKX_DLSS_RR	crates/nativ64-vkx/src/settings.rs:679,1244,1256
+switch	NATIV64_VKX_DLSS_RR_PRETRANSP	crates/nativ64-vkx/src/settings.rs:703,1245,1664
+switch	NATIV64_VKX_DLSS_NR	crates/nativ64-vkx/src/settings.rs:680,1640
+switch	NATIV64_VKX_DLSS_NR_DLL	crates/nativ64-vkx/src/settings.rs:681,1641
+switch	NATIV64_VKX_SHADERS	crates/nativ64-vkx/src/settings.rs:423,805,1217
+switch	NATIV64_VKX_SPLIT_GEOMETRY	crates/nativ64-vkx/src/settings.rs:420,1152,1155
+switch	NATIV64_VKX_SPLIT_LISTS	crates/nativ64-vkx/src/settings.rs:422,1220,1222
+switch	NATIV64_VKX_RT_POOL_UNALIAS	crates/nativ64-vkx/src/settings.rs:443,1152,1155
+switch	NATIV64_VKX_DLSS_COMPUTE	crates/nativ64-vkx/src/settings.rs:452,1198,1200
+switch	NATIV64_VKX_TEXTURE_LOD_BIAS	crates/nativ64-vkx/src/settings.rs:472,1172,1173
+switch	NATIV64_VKX_PROVEN_PATHS	crates/nativ64-vkx/src/settings.rs:756,1739,1810
+switch	NATIV64_VKX_CUSTOM_SCOPE	crates/nativ64-vkx/src/settings.rs:813,1358,1774
+switch	NATIV64_VKX_REEMIT	crates/nativ64-vkx/src/settings.rs:736,737,1743
+switch	NATIV64_VKX_INDIRECT_GUARD	crates/nativ64-vkx/src/settings.rs:745,1744,1804
+switch	NATIV64_VKX_DESCRIPTOR_GUARD	crates/nativ64-vkx/src/settings.rs:746
+switch	NATIV64_VKX_HEAP_WATCH	crates/nativ64-vkx/src/settings.rs:747
+switch	NATIV64_VKX_NO_UPDATE_COMPACTION	crates/nativ64-vkx/src/settings.rs:748
+switch	NATIV64_VKX_LOOP_GUARD	crates/nativ64-vkx/src/settings.rs:749
+switch	NATIV64_VKX_SAMPLER_FAULTS	crates/nativ64-vkx/src/settings.rs:750
+switch	NATIV64_VKX_INDIRECT_SENTINEL	crates/nativ64-vkx/src/settings.rs:743,1842
+switch	NATIV64_VKX_MINIMAP_ZOOM	crates/nativ64-vkx/src/settings.rs:780,1531
+switch	NATIV64_VKX_FOV	crates/nativ64-vkx/src/settings.rs:781,1282,1291
+switch	NATIV64_VKX_FOV_SCALE	crates/nativ64-vkx/src/settings.rs:784,1284,1286
+switch	NATIV64_VKX_GI_QUALITY	crates/nativ64-vkx/src/settings.rs:135,1302
+switch	NATIV64_VKX_SHADOW_QUALITY	crates/nativ64-vkx/src/settings.rs:136
+switch	NATIV64_VKX_RT_SHADOWS	crates/nativ64-vkx/src/settings.rs:137,1305
+switch	NATIV64_VKX_REFLECTION_QUALITY	crates/nativ64-vkx/src/settings.rs:138
+switch	NATIV64_VKX_HAIR_QUALITY	crates/nativ64-vkx/src/settings.rs:139
+switch	NATIV64_VKX_TESSELLATION	crates/nativ64-vkx/src/settings.rs:140
+switch	NATIV64_VKX_VOLUMETRICS_QUALITY	crates/nativ64-vkx/src/settings.rs:141
+switch	NATIV64_VKX_BVH_QUALITY	crates/nativ64-vkx/src/settings.rs:142
+switch	NATIV64_VKX_TEXTURE_QUALITY	crates/nativ64-vkx/src/settings.rs:143,1306
+switch	NATIV64_VKX_TERRAIN_QUALITY	crates/nativ64-vkx/src/settings.rs:144
+switch	NATIV64_VKX_TREE_QUALITY	crates/nativ64-vkx/src/settings.rs:145
+switch	NATIV64_VKX_GRASS_QUALITY	crates/nativ64-vkx/src/settings.rs:146
+switch	NATIV64_VKX_WATER_QUALITY	crates/nativ64-vkx/src/settings.rs:147
+switch	NATIV64_VKX_PARTICLE_QUALITY	crates/nativ64-vkx/src/settings.rs:148
+switch	NATIV64_VKX_POPULATION_DENSITY	crates/nativ64-vkx/src/settings.rs:149
+switch	NATIV64_VKX_AI_QUALITY	crates/nativ64-vkx/src/settings.rs:150
+switch	NATIV64_VKX_PHYSICS_QUALITY	crates/nativ64-vkx/src/settings.rs:151
+switch	NATIV64_VKX_MOTION_BLUR	crates/nativ64-vkx/src/settings.rs:152,1303
+switch	NATIV64_VKX_SHARPEN	crates/nativ64-vkx/src/settings.rs:153,1301
+switch	NATIV64_VKX_LOD_SCALE	crates/nativ64-vkx/src/settings.rs:154,1304,1314
+switch	NATIV64_VKX_CHECKING	crates/nativ64-vkx/src/settings.rs:711,1642,1956
+switch	NATIV64_VKX_FAULT_HISTORY	crates/nativ64-vkx/src/settings.rs:731,1862
+switch	NATIV64_VKX_FAULT_CHECKPOINTS	crates/nativ64-vkx/src/settings.rs:732,1862
+switch	NATIV64_VKX_BREADCRUMBS	crates/nativ64-vkx/src/settings.rs:839,1952
+switch	NATIV64_VKX_PERFORMANCE_HISTORY	crates/nativ64-vkx/src/settings.rs:751,1852
+switch	NATIV64_VKX_PUSH_HISTORY	crates/nativ64-vkx/src/settings.rs:755
+switch	NATIV64_VKX_NV_DIAGNOSTICS	crates/nativ64-vkx/src/settings.rs:754
+switch	NATIV64_VKX_COMPUTE_REEMIT	crates/nativ64-vkx/src/settings.rs:752
+switch	NATIV64_VKX_NULL_TABLE_GUARD	crates/nativ64-vkx/src/settings.rs:753
+switch	NATIV64_VKX_CAPTURE	crates/nativ64-vkx/src/settings.rs:712,1860,1873
+switch	NATIV64_STORAGE_CACHE_MB	crates/nativ64-gpu/src/xcrdapi/inflate_cache.rs:242
+switch	NATIV64_STORAGE_INFLATE_STORE	crates/nativ64-gpu/src/xcrdapi/inflate_store.rs:1297; launcher/nativ64_launcher/inflate_store.py:44; launcher/nativ64_launcher/core.py:681
+runtime env	NATIV64_STORAGE_INFLATE_STORE_DIR	crates/nativ64-gpu/src/xcrdapi/inflate_store.rs:1297; launcher/nativ64_launcher/inflate_store.py:37; launcher/nativ64_launcher/compose.py:290 (Maintenance > Folders)
+switch	NATIV64_STORAGE_INFLATE_STORE_MAX_GB	crates/nativ64-gpu/src/xcrdapi/inflate_store.rs:1316; launcher/nativ64_launcher/inflate_store.py:50
+runtime env	HOME	crates/nativ64-gpu/src/wsi/x11/keyboard.rs:55; crates/nativ64-gpu/src/xcrdapi/inflate_store.rs:1275; launcher/nativ64_launcher/inflate_store.py:31; crates/nativ64-loader/src/bin/nativ64-run.rs:410; crates/nativ64-loader/src/sdk.rs:269
+runtime env	XDG_CACHE_HOME	crates/nativ64-gpu/src/xcrdapi/inflate_store.rs:1272; launcher/nativ64_launcher/inflate_store.py:28; crates/nativ64-vkx/src/settings.rs:901; crates/nativ64-vkx/src/device.rs:265
+runtime env	NATIV64_VKX_GAME_DIR	crates/nativ64-vkx/src/prebuild.rs:218
+runtime env	NATIV64_ACP_MESSAGES	crates/nativ64/src/acphal.rs:256
+runtime env	NATIV64_APP_ID	crates/nativ64-gpu/src/wsi/wayland.rs:346,1044; crates/nativ64-gpu/src/wsi/x11.rs:155
+runtime env	NATIV64_AUDIO	crates/nativ64/src/audio_out.rs:95
+runtime env	NATIV64_AUDIO_LATE_POLICY	crates/nativ64/src/audio_out.rs:68
+runtime env	NATIV64_CONSOLE_CPUS	crates/nativ64/src/api_ms_win_core_sysinfo.rs:93
+runtime env	NATIV64_CONSOLE_MEMORY	crates/nativ64/src/console.rs:94
+runtime env	NATIV64_D3D12	crates/nativ64-loader/src/bin/nativ64-run.rs:156,193,194; crates/nativ64-loader/src/image.rs:854,873; crates/nativ64-loader/src/lib.rs:34
+runtime env	NATIV64_FAULT_DETAILS	crates/nativ64-loader/src/fault.rs:542
+runtime env	NATIV64_GPU	crates/nativ64-vkx/src/settings.rs:508,1357,1379
+runtime env	NATIV64_IDLE_INHIBIT	crates/nativ64-gpu/src/wsi/wayland.rs:792
+runtime env	NATIV64_PAD_INDEX	crates/nativ64/src/gameinput/host.rs:47
+runtime env	NATIV64_PAD_NAME	crates/nativ64/src/gameinput/host.rs:50
+runtime env	NATIV64_PAD_PS5_HIDAPI	crates/nativ64/src/gameinput/sdl.rs:251
+runtime env	NATIV64_PAD_STEAM_HIDAPI	crates/nativ64/src/gameinput/sdl.rs:250
+runtime env	NATIV64_INPUT_SCRIPT	crates/nativ64-gpu/src/wsi/wayland.rs:2346; crates/nativ64/src/gameinput.rs:1540
+runtime env	NATIV64_INPUT_SOCKET	crates/nativ64-gpu/src/wsi/wayland.rs:2347; crates/nativ64/src/gameinput.rs:1545
+runtime env	NATIV64_SKIP_INTRO	vkx-native/host/app/hooks/video_events.cpp:466
+runtime env	NATIV64_CURSOR	crates/nativ64-gpu/src/wsi/policy.rs:5; crates/nativ64-gpu/src/wsi/x11/tests.rs:76
+runtime env	NATIV64_KBM	crates/nativ64-gpu/src/wsi/external.rs:106; crates/nativ64-gpu/src/wsi/wayland.rs:354,2343; crates/nativ64-gpu/src/wsi/x11.rs:702
+runtime env	NATIV64_LAUNCH_NEW_GAME_EXIT	crates/nativ64/src/xgame.rs:378,627
+runtime env	NATIV64_MOUSE_SENSITIVITY	crates/nativ64/src/gameinput.rs:363,2338,2344
+runtime env	NATIV64_NATIVE_MODULES	crates/nativ64-loader/src/bin/nativ64-run.rs:295
+runtime env	NATIV64_NO_SEH	crates/nativ64-loader/src/fault.rs:538
+runtime env	NATIV64_PACKAGE_DIRS	crates/nativ64/src/paths.rs:38,333,337
+runtime env	NATIV64_PACKAGE_DLL_DEPS	crates/nativ64-loader/src/image.rs:747
+runtime env	NATIV64_POOL_CONTIGUOUS	crates/nativ64-gpu/src/xmem.rs:1118
+runtime env	NATIV64_SCRIPTS_DIR	crates/nativ64-title/src/hle/settings/menu/scripts.rs:21,52
+runtime env	NATIV64_RUNTIME_AREAS	crates/nativ64/src/xgame.rs:60
+runtime env	NATIV64_STORAGE_ASYNC	crates/nativ64-gpu/src/xcrdapi.rs:816; crates/nativ64-vkx/src/storage.rs:600
+runtime env	NATIV64_STORAGE_PAGES	crates/nativ64-gpu/src/xcrdapi.rs:281
+runtime env	NATIV64_STORAGE_UNPACK_THREADS	crates/nativ64-gpu/src/xcrdapi.rs:1352
+runtime env	NATIV64_TRACE_FILTER	crates/nativ64-loader/src/stubs.rs:112
+runtime env	NATIV64_TRACE_PAD_READS	crates/nativ64/src/gameinput.rs:1175; crates/nativ64/src/gameinput/mnk.rs:459
+runtime env	NATIV64_WINDOW_ICON	crates/nativ64-gpu/src/wsi/wayland.rs:768
+runtime env	NATIV64_WINDOW_TITLE	crates/nativ64-gpu/src/wsi/wayland.rs:763; crates/nativ64-gpu/src/wsi/x11.rs:794; crates/nativ64-loader/src/bin/nativ64-run.rs:533
+runtime env	NATIV64_XASYNC_DEFER	crates/nativ64/src/xasync.rs:131
+runtime env	NATIV64_XASYNC_DEFER_US	crates/nativ64/src/xasync.rs:134
+runtime env	NATIV64_XASYNC_WAIT_CALLBACK	crates/nativ64/src/xasync.rs:108
+runtime env	NATIV64_XMA_CROSS	crates/nativ64/src/shape_xma.rs:181
+runtime env	NATIV64_XMA_DUMP	crates/nativ64/src/shape_xma.rs:256
+runtime env	NATIV64_XMA_OVERLAP	crates/nativ64/src/shape_xma.rs:206
+runtime env	NATIV64_XMA_PRIORITY	crates/nativ64/src/shape_xma.rs:931
+runtime env	NATIV64_XMA_UPDATES	crates/nativ64/src/shape_xma.rs:85
+runtime env	NATIV64_XMEM_STATS_FULL	crates/nativ64-gpu/src/xmem.rs:319,2703
+runtime env	NATIV64_XMEM_USED	crates/nativ64-gpu/src/xmem.rs:353,2704,2888
+runtime env	WAYLAND_DISPLAY	crates/nativ64-gpu/src/wsi/wayland.rs:613,2600; crates/nativ64-gpu/src/wsi/x11/tests.rs:64; crates/nativ64-loader/src/bin/nativ64-run.rs:70
+runtime env	WAYLAND_SOCKET	crates/nativ64-gpu/src/wsi/wayland.rs:614
+runtime env	XDG_DATA_HOME	crates/nativ64-loader/src/sdk/anr.rs:437; crates/nativ64-vkx/src/settings.rs:578,1378; crates/nativ64-vkx/src/trust.rs:123,205
+wrapper env	NATIV64_RUN	../run-native.sh:7
+wrapper env	NATIV64_TIMEOUT	../run-native.sh:25
+launcher CLI	-h, --help	launcher/nativ64_launcher/cli.py:18
+launcher CLI	--version	launcher/nativ64_launcher/cli.py:19
+launcher CLI	--game-dir	launcher/nativ64_launcher/cli.py:126
+launcher CLI	--print-env	launcher/nativ64_launcher/cli.py:146
+launcher CLI	--play	launcher/nativ64_launcher/cli.py:161
+launcher CLI	--prepare	launcher/nativ64_launcher/cli.py:171
+launcher CLI	--stop	launcher/nativ64_launcher/cli.py:178
+launcher CLI	--kill	launcher/nativ64_launcher/cli.py:194
+launcher CLI	--history	launcher/nativ64_launcher/cli.py:200
+launcher CLI	--presets	launcher/nativ64_launcher/cli.py:203
+launcher CLI	--list-pads	launcher/nativ64_launcher/cli.py:30
+launcher CLI	--check	launcher/nativ64_launcher/cli.py:217
+launcher CLI	--install-desktop-entry	launcher/nativ64_launcher/cli.py:143
+launcher CLI	--zip-logs	launcher/nativ64_launcher/cli.py:206
+launcher CLI	--load-preset	launcher/nativ64_launcher/cli.py:130
+launcher CLI	--card	launcher/nativ64_launcher/cli.py:138
+runner CLI	--data	crates/nativ64-loader/src/bin/nativ64-run.rs:86
+runner CLI	--timeout	crates/nativ64-loader/src/bin/nativ64-run.rs:129
+runner CLI	--trace-imports	crates/nativ64-loader/src/bin/nativ64-run.rs:104
+runner CLI	--list-pads	crates/nativ64-loader/src/bin/nativ64-run.rs:20
+runner CLI	--check	crates/nativ64-loader/src/bin/nativ64-run.rs:120
+runner CLI	--all	crates/nativ64-loader/src/bin/nativ64-run.rs:154
+runner CLI	--prepare	crates/nativ64-loader/src/bin/nativ64-run.rs:233
+runner CLI	--jobs	crates/nativ64-vkx/src/prebuild.rs:125
+runner CLI	--report	crates/nativ64-vkx/src/prebuild.rs:370

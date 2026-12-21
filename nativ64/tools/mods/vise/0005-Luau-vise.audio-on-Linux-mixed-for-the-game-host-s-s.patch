@@ -1,0 +1,772 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 15:26:54 +0000
+Subject: [PATCH 05/11] Luau: vise.audio on Linux, mixed for the game host's
+ sound output
+
+vise.audio.play and play_at go into a mixer of VISE's own; the game host's
+sound thread pulls it through vise_luau_audio_mix (stereo float at its rate),
+so VISE opens no sound server connection inside the game. It follows the
+XAudio2 path: the same pan, distance volume and state-variable low-pass per
+sound, 32 sounds in places and 16 plain ones. Ogg Opus files decode with the
+system's libopus (libopus.so.0, opened when first needed). Linux tests mix
+plain, stereo, resampled and placed sounds, and decode a tone libopus
+encoded, pre-skip dropped.
+---
+ plugins/luau/include/vise_luau.h           |   9 +
+ plugins/luau/src/opus_audio.cpp            |  90 +++++-
+ plugins/luau/src/plugin.cpp                |  17 ++
+ plugins/luau/src/spatial_audio.cpp         | 316 +++++++++++++++++++++
+ plugins/luau/src/spatial_audio.hpp         |   9 +
+ plugins/luau/tests/opus_audio_tests.cpp    |  76 +++++
+ plugins/luau/tests/spatial_audio_tests.cpp |  94 ++++++
+ 7 files changed, 608 insertions(+), 3 deletions(-)
+
+diff --git a/plugins/luau/include/vise_luau.h b/plugins/luau/include/vise_luau.h
+index b83165f..0ac6733 100644
+--- a/plugins/luau/include/vise_luau.h
++++ b/plugins/luau/include/vise_luau.h
+@@ -305,6 +305,15 @@ typedef vise_status_t (VISE_CALL *vise_luau_set_test_pad_fn)(vise_str_view_t nam
+ #define VISE_LUAU_SET_TEST_PAD \
+     VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT vise_status_t VISE_CALL vise_luau_set_test_pad
+ 
++/* Linux: the scripts' sounds (vise.audio) for the game host's sound output, which calls this on its
++ * sound thread: adds what is playing to `out` (interleaved stereo float, `frames` frames at `rate`
++ * Hz) and moves every sound on by that much. Until a host has called it, vise.audio plays nothing.
++ * Returns `frames`, or 0 when nothing played. */
++typedef uint32_t (VISE_CALL *vise_luau_audio_mix_fn)(float *out, uint32_t frames, uint32_t rate);
++
++#define VISE_LUAU_AUDIO_MIX \
++    VISE_PLUGIN_ENTRY_LINKAGE VISE_PLUGIN_EXPORT uint32_t VISE_CALL vise_luau_audio_mix
++
+ /* DevBridge: evaluate a Luau expression or statement chunk on the script tick thread
+  * with standard execution/memory budgets and print(...) capture.
+  * timeout_ms == 0 defaults to 2000 ms; non-zero values are clamped to 50..10000 ms.
+diff --git a/plugins/luau/src/opus_audio.cpp b/plugins/luau/src/opus_audio.cpp
+index ffb40a4..18f3f47 100644
+--- a/plugins/luau/src/opus_audio.cpp
++++ b/plugins/luau/src/opus_audio.cpp
+@@ -18,6 +18,9 @@
+ #include <mfobjects.h>
+ #include <mftransform.h>
+ #include <unknwn.h>
++#elif defined(__linux__)
++#include <dlfcn.h>
++#include <mutex>
+ #endif
+ 
+ namespace vise::luau {
+@@ -657,6 +660,86 @@ std::optional<std::vector<std::int16_t>> decode(const OggOpusStream& stream)
+     return std::move(out.pcm);
+ }
+ 
++#endif // _WIN32
++
++#if defined(__linux__) && !defined(_WIN32)
++// The system's libopus (libopus.so.0), opened once and kept.
++constexpr std::uint32_t opus_rate = 48000u;
++struct LibOpus {
++    void* (*create)(std::int32_t, int, int*) = nullptr;
++    int (*decode)(void*, const unsigned char*, std::int32_t, std::int16_t*, int, int) = nullptr;
++    int (*ctl)(void*, int, ...) = nullptr;
++    void (*destroy)(void*) = nullptr;
++    bool ready() const noexcept { return create && decode && ctl && destroy; }
++};
++
++const LibOpus& libopus() noexcept
++{
++    static LibOpus api;
++    static std::once_flag once;
++    std::call_once(once, [] {
++        void* h = ::dlopen("libopus.so.0", RTLD_NOW | RTLD_LOCAL);
++        if (h == nullptr)
++            return;
++        api.create = reinterpret_cast<decltype(api.create)>(::dlsym(h, "opus_decoder_create"));
++        api.decode = reinterpret_cast<decltype(api.decode)>(::dlsym(h, "opus_decode"));
++        api.ctl = reinterpret_cast<decltype(api.ctl)>(::dlsym(h, "opus_decoder_ctl"));
++        api.destroy = reinterpret_cast<decltype(api.destroy)>(::dlsym(h, "opus_decoder_destroy"));
++    });
++    return api;
++}
++
++// Every packet through libopus at 48 kHz: the pre-skip dropped, the header's gain applied, exactly as
++// long as the stream says.
++std::optional<std::vector<std::int16_t>> decode(const OggOpusStream& stream)
++{
++    const LibOpus& opus = libopus();
++    if (!opus.ready() || (stream.channels != 1u && stream.channels != 2u))
++        return std::nullopt;
++    int error = 0;
++    void* decoder = opus.create(static_cast<std::int32_t>(opus_rate), stream.channels, &error);
++    if (decoder == nullptr || error != 0)
++        return std::nullopt;
++    struct Free {
++        const LibOpus& api;
++        void* d;
++        ~Free() { api.destroy(d); }
++    } free_decoder{opus, decoder};
++    constexpr int opus_set_gain_request = 4034;
++    if (stream.output_gain_q8 != 0 && opus.ctl(decoder, opus_set_gain_request, int{stream.output_gain_q8}) != 0)
++        return std::nullopt;
++    const std::size_t channels = stream.channels;
++    const std::size_t wanted = static_cast<std::size_t>(stream.samples) * channels;
++    std::size_t skip = static_cast<std::size_t>(stream.pre_skip) * channels;
++    std::vector<std::int16_t> pcm;
++    pcm.reserve(wanted);
++    std::vector<std::int16_t> frame(static_cast<std::size_t>(max_packet_samples) * channels);
++    std::size_t at = 0;
++    for (const std::uint32_t size : stream.sizes) {
++        if (at + size > stream.bytes.size())
++            return std::nullopt;
++        const int got = opus.decode(decoder, stream.bytes.data() + at, static_cast<std::int32_t>(size),
++                                    frame.data(), static_cast<int>(max_packet_samples), 0);
++        at += size;
++        if (got < 0)
++            return std::nullopt;
++        std::size_t n = static_cast<std::size_t>(got) * channels;
++        std::size_t from = std::min(skip, n);
++        skip -= from;
++        n -= from;
++        const std::size_t take = std::min(n, wanted - std::min(wanted, pcm.size()));
++        pcm.insert(pcm.end(), frame.begin() + static_cast<std::ptrdiff_t>(from),
++                   frame.begin() + static_cast<std::ptrdiff_t>(from + take));
++        if (pcm.size() >= wanted)
++            break;
++    }
++    if (pcm.size() < wanted)
++        return std::nullopt;
++    return pcm;
++}
++#endif
++
++#if defined(_WIN32) || defined(__linux__)
+ void put_u16(std::vector<std::uint8_t>& out, std::uint16_t value)
+ {
+     out.push_back(static_cast<std::uint8_t>(value & 0xFFu));
+@@ -673,8 +756,7 @@ void put_tag(std::vector<std::uint8_t>& out, const char* tag)
+ {
+     out.insert(out.end(), tag, tag + 4);
+ }
+-
+-#endif // _WIN32
++#endif
+ 
+ } // namespace
+ 
+@@ -722,6 +804,8 @@ bool opus_decoder_available() noexcept
+ {
+ #ifdef _WIN32
+     return media_foundation().ready();
++#elif defined(__linux__)
++    return libopus().ready();
+ #else
+     return false;
+ #endif
+@@ -729,7 +813,7 @@ bool opus_decoder_available() noexcept
+ 
+ std::optional<std::vector<std::uint8_t>> decode_ogg_opus_to_wav(std::span<const std::uint8_t> file) noexcept
+ {
+-#ifdef _WIN32
++#if defined(_WIN32) || defined(__linux__)
+     try {
+         const std::optional<OggOpusStream> stream = parse(file);
+         if (!stream)
+diff --git a/plugins/luau/src/plugin.cpp b/plugins/luau/src/plugin.cpp
+index 3f68494..9d0f01b 100644
+--- a/plugins/luau/src/plugin.cpp
++++ b/plugins/luau/src/plugin.cpp
+@@ -8526,6 +8526,16 @@ int Script::audio_play(lua_State* vm)
+                          : play(target->c_str(), nullptr, kSndFilename | kSndAsync | kSndNoDefault);
+     }
+     lua_pushboolean(vm, played ? 1 : 0);
++#elif defined(__linux__)
++    // Into VISE's mix, which the host's sound output pulls (vise_luau_audio_mix).
++    std::optional<std::vector<std::uint8_t>> wav;
++    if (is_opus) {
++        if (const auto file = read_sound_file(*target, vise::luau::max_opus_file_bytes))
++            wav = vise::luau::decode_ogg_opus_to_wav(*file);
++    } else {
++        wav = read_sound_file(*target, vise::luau::max_spatial_wav_bytes);
++    }
++    lua_pushboolean(vm, wav && vise::luau::plain_play(std::move(*wav)) ? 1 : 0);
+ #else
+     (void)is_opus;
+     lua_pushboolean(vm, 0);
+@@ -14114,6 +14124,13 @@ extern "C" VISE_PLUGIN_EXPORT void VISE_CALL vise_luau_set_test_weapon_catalog(
+     vise::luau::weapon::set_weapon_catalog_override(image_base, read, ctx);
+ }
+ 
++#if defined(__linux__)
++VISE_LUAU_AUDIO_MIX(float* out, uint32_t frames, uint32_t rate)
++{
++    return vise::luau::host_mix(out, frames, rate);
++}
++#endif
++
+ VISE_LUAU_SET_TEST_PAD(vise_str_view_t name, float value)
+ {
+     const std::string_view control(name.data != nullptr ? name.data : "", name.data != nullptr ? name.len : 0u);
+diff --git a/plugins/luau/src/spatial_audio.cpp b/plugins/luau/src/spatial_audio.cpp
+index 9809f91..7e65958 100644
+--- a/plugins/luau/src/spatial_audio.cpp
++++ b/plugins/luau/src/spatial_audio.cpp
+@@ -18,6 +18,10 @@
+ #include <windows.h>
+ 
+ #include <xaudio2.h>
++#elif defined(__linux__)
++#include <mutex>
++#include <optional>
++#include <vector>
+ #endif
+ 
+ namespace vise::luau {
+@@ -549,6 +553,308 @@ void spatial_shutdown() noexcept
+     p.retry_after = 0;
+ }
+ 
++#elif defined(__linux__)
++// Linux: VISE mixes its sounds itself and the host's sound output pulls the mix (host_mix, from
++// vise_luau_audio_mix): no sound server connection of VISE's own inside the game. The mix follows
++// the Windows path: XAudio2's output matrix (pan), volume (distance) and its low-pass state-variable
++// filter (one over Q = 1), per sound.
++namespace {
++
++struct Voice {
++    std::uint32_t id = 0;
++    const void* owner = nullptr; // null: a plain sound (vise.audio.play), centred at full volume
++    std::vector<float> frames;   // the sound's samples as float, its own channels and rate
++    std::uint16_t channels = 1;
++    std::uint32_t rate = 48000;
++    double at = 0.0;             // where it plays, in its own frames
++    double x = 0.0, y = 0.0, z = 0.0;
++    Reach reach;
++    SpatialMix mix;
++    float low[2] = {0.0f, 0.0f}, band[2] = {0.0f, 0.0f};
++};
++
++struct Mixer {
++    std::mutex lock;
++    std::vector<Voice> voices;
++    std::vector<std::pair<const void*, Ears>> ears;
++    std::uint32_t next_id = 1;
++};
++
++Mixer& mixer() noexcept
++{
++    static Mixer& m = *new Mixer; // the host may pull while the process ends
++    return m;
++}
++
++// A host has pulled a mix: sounds are heard.
++std::atomic<bool> g_host_pulls{false};
++
++constexpr std::size_t max_plain_sounds = 16u;
++
++std::optional<Voice> voice_of(std::span<const std::uint8_t> wav) noexcept
++{
++    const std::optional<PcmFormat> f = parse_wav(wav);
++    if (!f || (f->channels != 1u && f->channels != 2u) || f->block_align == 0u)
++        return std::nullopt;
++    if (f->data_offset > wav.size() || f->data_bytes > wav.size() - f->data_offset)
++        return std::nullopt;
++    Voice v;
++    v.channels = f->channels;
++    v.rate = f->sample_rate;
++    const std::uint8_t* p = wav.data() + f->data_offset;
++    const std::size_t samples = f->data_bytes / f->block_align * f->channels;
++    try {
++        v.frames.resize(samples);
++    } catch (...) {
++        return std::nullopt;
++    }
++    const std::size_t width = f->bits / 8u;
++    for (std::size_t i = 0; i < samples; ++i) {
++        const std::uint8_t* q = p + i * width;
++        float x = 0.0f;
++        if (f->is_float && f->bits == 32u) {
++            std::memcpy(&x, q, 4);
++            if (!std::isfinite(x))
++                x = 0.0f;
++        } else if (f->bits == 16u) {
++            std::int16_t v16;
++            std::memcpy(&v16, q, 2);
++            x = static_cast<float>(v16) / 32768.0f;
++        } else if (f->bits == 8u) {
++            x = (static_cast<float>(*q) - 128.0f) / 128.0f;
++        } else {
++            return std::nullopt;
++        }
++        v.frames[i] = x;
++    }
++    return v;
++}
++
++const Ears* ears_of(const Mixer& m, const void* owner) noexcept
++{
++    for (const auto& [who, ears] : m.ears) {
++        if (who == owner)
++            return &ears;
++    }
++    return nullptr;
++}
++
++void apply(const Mixer& m, Voice& v) noexcept
++{
++    if (v.owner == nullptr)
++        return;
++    const Ears* ears = ears_of(m, v.owner);
++    v.mix = spatial_mix(ears != nullptr ? *ears : Ears{v.x, v.y, v.z, 0.0}, v.x, v.y, v.z, v.reach);
++}
++
++Voice* find_voice(Mixer& m, const void* owner, std::uint32_t id) noexcept
++{
++    for (Voice& v : m.voices) {
++        if (v.id == id && v.owner == owner && owner != nullptr)
++            return &v;
++    }
++    return nullptr;
++}
++
++std::size_t count(const Mixer& m, bool spatial) noexcept
++{
++    return static_cast<std::size_t>(std::count_if(m.voices.begin(), m.voices.end(),
++                                                  [spatial](const Voice& v) { return (v.owner != nullptr) == spatial; }));
++}
++
++std::uint32_t add(Mixer& m, Voice&& v) noexcept
++{
++    try {
++        v.id = m.next_id;
++        m.next_id = m.next_id == 0xFFFFFFFFu ? 1u : m.next_id + 1u;
++        apply(m, v);
++        m.voices.push_back(std::move(v));
++        return m.voices.back().id;
++    } catch (...) {
++        return 0u;
++    }
++}
++
++} // namespace
++
++bool spatial_audio_available() noexcept
++{
++    return g_host_pulls.load(std::memory_order_acquire);
++}
++
++bool spatial_has_room() noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    return g_host_pulls.load(std::memory_order_acquire) && count(m, true) < max_spatial_sounds;
++}
++
++std::uint32_t spatial_play(const void* owner, std::vector<std::uint8_t> wav, double x, double y, double z,
++                           const Reach& reach) noexcept
++{
++    if (owner == nullptr || !g_host_pulls.load(std::memory_order_acquire) || wav.size() > max_spatial_wav_bytes)
++        return 0u;
++    std::optional<Voice> v = voice_of(wav);
++    if (!v)
++        return 0u;
++    v->owner = owner;
++    v->x = x;
++    v->y = y;
++    v->z = z;
++    v->reach = reach;
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    if (count(m, true) >= max_spatial_sounds)
++        return 0u;
++    return add(m, std::move(*v));
++}
++
++bool plain_play(std::vector<std::uint8_t> wav) noexcept
++{
++    if (!g_host_pulls.load(std::memory_order_acquire) || wav.size() > max_spatial_wav_bytes)
++        return false;
++    std::optional<Voice> v = voice_of(wav);
++    if (!v)
++        return false;
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    if (count(m, false) >= max_plain_sounds)
++        return false;
++    return add(m, std::move(*v)) != 0u;
++}
++
++bool spatial_move(const void* owner, std::uint32_t id, double x, double y, double z) noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    Voice* v = find_voice(m, owner, id);
++    if (v == nullptr)
++        return false;
++    v->x = x;
++    v->y = y;
++    v->z = z;
++    apply(m, *v);
++    return true;
++}
++
++bool spatial_stop(const void* owner, std::uint32_t id) noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    Voice* v = find_voice(m, owner, id);
++    if (v == nullptr)
++        return false;
++    m.voices.erase(m.voices.begin() + (v - m.voices.data()));
++    return true;
++}
++
++bool spatial_playing(const void* owner, std::uint32_t id) noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    return find_voice(m, owner, id) != nullptr;
++}
++
++void spatial_set_ears(const void* owner, const Ears& ears) noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    bool known = false;
++    for (auto& [who, heard] : m.ears) {
++        if (who == owner) {
++            heard = ears;
++            known = true;
++        }
++    }
++    if (!known) {
++        try {
++            m.ears.emplace_back(owner, ears);
++        } catch (...) {
++            return;
++        }
++    }
++    for (Voice& v : m.voices) {
++        if (v.owner == owner)
++            apply(m, v);
++    }
++}
++
++void spatial_stop_all(const void* owner) noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    std::erase_if(m.voices, [owner](const Voice& v) { return v.owner == owner && owner != nullptr; });
++    std::erase_if(m.ears, [owner](const auto& entry) { return entry.first == owner; });
++}
++
++void spatial_shutdown() noexcept
++{
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    m.voices.clear();
++    m.ears.clear();
++}
++
++std::uint32_t host_mix(float* out, std::uint32_t frames, std::uint32_t rate) noexcept
++{
++    if (out == nullptr || frames == 0u || rate < 8000u || rate > 384000u)
++        return 0u;
++    g_host_pulls.store(true, std::memory_order_release);
++    Mixer& m = mixer();
++    std::lock_guard<std::mutex> lock(m.lock);
++    if (m.voices.empty())
++        return 0u;
++    for (Voice& v : m.voices) {
++        const double step = static_cast<double>(v.rate) / static_cast<double>(rate);
++        const std::size_t length = v.frames.size() / v.channels;
++        const bool spatial = v.owner != nullptr;
++        // A stereo sound is heard as one in a place (XAudio2's matrix shares each channel by 1/sqrt 2).
++        const float share = v.channels == 2u ? 0.70710677f : 1.0f;
++        const float f = spatial ? filter_frequency(v.mix.cutoff_hz, rate) : 1.0f;
++        for (std::uint32_t i = 0; i < frames; ++i) {
++            const std::size_t at = static_cast<std::size_t>(v.at);
++            if (at >= length)
++                break;
++            const float t = static_cast<float>(v.at - static_cast<double>(at));
++            const std::size_t next = at + 1u < length ? at + 1u : at;
++            float s[2];
++            for (std::uint16_t c = 0; c < v.channels; ++c) {
++                const float a = v.frames[at * v.channels + c];
++                const float b = v.frames[next * v.channels + c];
++                s[c] = a + (b - a) * t;
++                if (spatial && f < 1.0f) {
++                    // Chamberlin state-variable low-pass, as XAudio2's LowPassFilter.
++                    v.low[c] += f * v.band[c];
++                    const float high = s[c] - v.low[c] - v.band[c];
++                    v.band[c] += f * high;
++                    s[c] = v.low[c];
++                }
++            }
++            float left = 0.0f, right = 0.0f;
++            if (spatial) {
++                for (std::uint16_t c = 0; c < v.channels; ++c) {
++                    left += s[c] * v.mix.left * share;
++                    right += s[c] * v.mix.right * share;
++                }
++                left *= v.mix.gain;
++                right *= v.mix.gain;
++            } else if (v.channels == 2u) {
++                left = s[0];
++                right = s[1];
++            } else {
++                left = right = s[0];
++            }
++            out[i * 2u] += left;
++            out[i * 2u + 1u] += right;
++            v.at += step;
++        }
++    }
++    std::erase_if(m.voices, [](const Voice& v) {
++        return static_cast<std::size_t>(v.at) >= v.frames.size() / v.channels;
++    });
++    return frames;
++}
++
+ #else
+ 
+ bool spatial_audio_available() noexcept
+@@ -587,6 +893,16 @@ void spatial_set_ears(const void*, const Ears&) noexcept {}
+ 
+ void spatial_stop_all(const void*) noexcept {}
+ 
++bool plain_play(std::vector<std::uint8_t>) noexcept
++{
++    return false;
++}
++
++std::uint32_t host_mix(float*, std::uint32_t, std::uint32_t) noexcept
++{
++    return 0u;
++}
++
+ #endif
+ 
+ } // namespace vise::luau
+diff --git a/plugins/luau/src/spatial_audio.hpp b/plugins/luau/src/spatial_audio.hpp
+index cf2ecd0..5f7ef9d 100644
+--- a/plugins/luau/src/spatial_audio.hpp
++++ b/plugins/luau/src/spatial_audio.hpp
+@@ -109,4 +109,13 @@ void spatial_stop_all(const void* owner) noexcept;
+ // next spatial_play opens XAudio2 again. Not from an XAudio2 callback.
+ void spatial_shutdown() noexcept;
+ 
++// Linux: a sound of vise.audio.play (no place, full volume) for the host's mix. False while no host
++// pulls a mix, for a file that is not a WAV VISE reads, or with 16 such sounds playing.
++bool plain_play(std::vector<std::uint8_t> wav) noexcept;
++
++// Linux: adds what is playing to `out` (interleaved stereo float, `frames` frames at `rate` Hz) and
++// moves every sound on by that much; the host's sound thread calls it (vise_luau_audio_mix). Until
++// a host has called it, sounds do not start. Returns `frames`, or 0 when nothing played.
++std::uint32_t host_mix(float* out, std::uint32_t frames, std::uint32_t rate) noexcept;
++
+ } // namespace vise::luau
+diff --git a/plugins/luau/tests/opus_audio_tests.cpp b/plugins/luau/tests/opus_audio_tests.cpp
+index cda85db..e9cd95c 100644
+--- a/plugins/luau/tests/opus_audio_tests.cpp
++++ b/plugins/luau/tests/opus_audio_tests.cpp
+@@ -1,3 +1,7 @@
++#if defined(__linux__)
++#include <dlfcn.h>
++#endif
++#include <cmath>
+ #include "../src/opus_audio.hpp"
+ 
+ #include <cstddef>
+@@ -365,8 +369,80 @@ void test_crc_edge_cases()
+ 
+ } // namespace
+ 
++#if defined(__linux__)
++// Linux decodes with the system's libopus: a tone encoded by libopus comes back as long as the
++// stream says (the pre-skip dropped) and still a tone. Skipped where libopus is missing.
++void test_linux_libopus_decode()
++{
++    using namespace vise::luau;
++    void* lib = ::dlopen("libopus.so.0", RTLD_NOW | RTLD_LOCAL);
++    if (lib == nullptr || !opus_decoder_available()) {
++        std::puts("opus_audio_tests: no libopus here, decode not checked");
++        return;
++    }
++    using CreateFn = void* (*)(std::int32_t, int, int, int*);
++    using EncodeFn = std::int32_t (*)(void*, const std::int16_t*, int, unsigned char*, std::int32_t);
++    using DestroyFn = void (*)(void*);
++    auto create = reinterpret_cast<CreateFn>(::dlsym(lib, "opus_encoder_create"));
++    auto encode = reinterpret_cast<EncodeFn>(::dlsym(lib, "opus_encode"));
++    auto destroy = reinterpret_cast<DestroyFn>(::dlsym(lib, "opus_encoder_destroy"));
++    CHECK(create && encode && destroy);
++    if (!create || !encode || !destroy)
++        return;
++    int error = 0;
++    void* enc = create(48000, 1, 2049 /* OPUS_APPLICATION_AUDIO */, &error);
++    CHECK(enc != nullptr && error == 0);
++    std::vector<std::uint8_t> packets, lacing;
++    std::vector<std::int16_t> pcm(960);
++    for (int frame = 0; frame < 5; ++frame) {
++        for (int i = 0; i < 960; ++i)
++            pcm[static_cast<std::size_t>(i)] = static_cast<std::int16_t>(
++                12000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * (frame * 960 + i) / 48000.0));
++        unsigned char out[1500];
++        const std::int32_t n = encode(enc, pcm.data(), 960, out, sizeof out);
++        CHECK(n > 0 && n < 255);
++        if (n <= 0 || n >= 255)
++            return;
++        packets.insert(packets.end(), out, out + n);
++        lacing.push_back(static_cast<std::uint8_t>(n));
++    }
++    destroy(enc);
++    const std::vector<std::uint8_t> head = make_opus_head(1u, 312u);
++    const std::vector<std::uint8_t> tags = make_opus_tags("vise-test");
++    const auto file = concat({make_ogg_page(0x02u, 0u, kSerial, 0u, {static_cast<std::uint8_t>(head.size())}, head),
++                              make_ogg_page(0x00u, 0u, kSerial, 1u, {static_cast<std::uint8_t>(tags.size())}, tags),
++                              make_ogg_page(0x04u, 5u * 960u, kSerial, 2u, lacing, packets)});
++    const auto wav = decode_ogg_opus_to_wav(file);
++    CHECK(wav.has_value());
++    if (!wav)
++        return;
++    const std::size_t frames = 5u * 960u - 312u;
++    CHECK(wav->size() == 44u + frames * 2u);
++    double energy = 0.0;
++    for (std::size_t i = 44u + 2000u; i + 1u < wav->size(); i += 2u) {
++        const auto v = static_cast<std::int16_t>((*wav)[i] | ((*wav)[i + 1u] << 8));
++        energy += static_cast<double>(v) * v;
++    }
++    const double rms = std::sqrt(energy / static_cast<double>((wav->size() - 44u - 2000u) / 2u));
++    CHECK(rms > 4000.0 && rms < 12000.0); // a 12000-peak sine is about 8485 RMS
++    // The pre-skip (the encoder's look-ahead) is gone: the tone is there from the first sample.
++    double start = 0.0;
++    for (std::size_t i = 44u; i < 44u + 2u * 256u; i += 2u) {
++        const auto v = static_cast<std::int16_t>((*wav)[i] | ((*wav)[i + 1u] << 8));
++        start += static_cast<double>(v) * v;
++    }
++    CHECK(std::sqrt(start / 256.0) > 3000.0);
++    std::vector<std::uint8_t> broken = file;
++    broken[broken.size() - 3u] ^= 0xFFu; // the last packet's bytes, CRC now wrong
++    CHECK(!decode_ogg_opus_to_wav(broken).has_value());
++}
++#endif
++
+ int main()
+ {
++#if defined(__linux__)
++    test_linux_libopus_decode();
++#endif
+     test_opus_packet_padding_hardening();
+     test_ogg_header_and_flags_hardening();
+     test_opus_tags_hardening();
+diff --git a/plugins/luau/tests/spatial_audio_tests.cpp b/plugins/luau/tests/spatial_audio_tests.cpp
+index b4c25b4..8c04421 100644
+--- a/plugins/luau/tests/spatial_audio_tests.cpp
++++ b/plugins/luau/tests/spatial_audio_tests.cpp
+@@ -318,6 +318,97 @@ void test_room_and_shutdown()
+     CHECK(!spatial_playing(&owner, again));
+ }
+ 
++#if defined(__linux__)
++// A WAV of `frames` frames, every one of them the same samples.
++std::vector<std::uint8_t> steady_wav(std::uint16_t channels, std::uint32_t rate, std::int16_t left,
++                                     std::int16_t right, std::uint32_t frames)
++{
++    std::vector<std::uint8_t> body;
++    put_tag(body, "WAVE");
++    put_tag(body, "fmt ");
++    put_u32(body, 16u);
++    put_u16(body, 1u);
++    put_u16(body, channels);
++    put_u32(body, rate);
++    put_u32(body, rate * channels * 2u);
++    put_u16(body, static_cast<std::uint16_t>(channels * 2u));
++    put_u16(body, 16u);
++    put_tag(body, "data");
++    put_u32(body, frames * channels * 2u);
++    for (std::uint32_t i = 0; i < frames; ++i) {
++        put_u16(body, static_cast<std::uint16_t>(left));
++        if (channels == 2u)
++            put_u16(body, static_cast<std::uint16_t>(right));
++    }
++    std::vector<std::uint8_t> file;
++    put_tag(file, "RIFF");
++    put_u32(file, static_cast<std::uint32_t>(body.size()));
++    file.insert(file.end(), body.begin(), body.end());
++    return file;
++}
++
++// Linux: the host pulls VISE's mix (host_mix); nothing plays before it does.
++void test_linux_host_mix()
++{
++    using namespace vise::luau;
++    CHECK(!spatial_audio_available());
++    CHECK(!plain_play(steady_wav(1, 48000, 16384, 0, 960)));
++    std::vector<float> out(480u * 2u, 0.0f);
++    CHECK(host_mix(out.data(), 480u, 48000u) == 0u); // nothing playing, but a host now pulls
++    CHECK(spatial_audio_available());
++
++    // A plain mono sound: both sides, at its own level, then gone.
++    CHECK(plain_play(steady_wav(1, 48000, 16384, 0, 960)));
++    std::fill(out.begin(), out.end(), 0.0f);
++    CHECK(host_mix(out.data(), 480u, 48000u) == 480u);
++    CHECK(near_to(out[0], 0.5) && near_to(out[1], 0.5) && near_to(out[958], 0.5) && near_to(out[959], 0.5));
++    std::fill(out.begin(), out.end(), 0.0f);
++    CHECK(host_mix(out.data(), 480u, 48000u) == 480u);
++    CHECK(near_to(out[959], 0.5));
++    CHECK(host_mix(out.data(), 480u, 48000u) == 0u); // played out and let go
++
++    // Stereo keeps its sides; the mix adds to what the host has.
++    CHECK(plain_play(steady_wav(2, 48000, 16384, -8192, 480)));
++    std::fill(out.begin(), out.end(), 0.25f);
++    CHECK(host_mix(out.data(), 480u, 48000u) == 480u);
++    CHECK(near_to(out[0], 0.75) && near_to(out[1], 0.0));
++
++    // Another rate: 480 frames at 24 kHz last 960 frames at 48 kHz.
++    CHECK(plain_play(steady_wav(1, 24000, 16384, 0, 480)));
++    std::fill(out.begin(), out.end(), 0.0f);
++    host_mix(out.data(), 480u, 48000u);
++    std::fill(out.begin(), out.end(), 0.0f);
++    host_mix(out.data(), 480u, 48000u);
++    CHECK(near_to(out[900], 0.5));
++    CHECK(host_mix(out.data(), 480u, 48000u) == 0u);
++
++    // A sound in a place: east of ears facing north is heard on the right; it moves and stops.
++    int owner = 0;
++    spatial_set_ears(&owner, Ears{0.0, 0.0, 0.0, 0.0});
++    const std::uint32_t id = spatial_play(&owner, steady_wav(1, 48000, 16384, 0, 48000), 10.0, 0.0, 0.0, Reach{});
++    CHECK(id != 0u && spatial_playing(&owner, id));
++    std::fill(out.begin(), out.end(), 0.0f);
++    host_mix(out.data(), 480u, 48000u);
++    CHECK(out[959] > 0.0f && out[959] > 2.0f * out[958]);
++    CHECK(spatial_move(&owner, id, -10.0, 0.0, 0.0));
++    for (int i = 0; i < 4; ++i) { // the filter settles
++        std::fill(out.begin(), out.end(), 0.0f);
++        host_mix(out.data(), 480u, 48000u);
++    }
++    CHECK(out[958] > 2.0f * out[959]);
++    int other = 0;
++    CHECK(!spatial_stop(&other, id)); // only its owner stops it
++    CHECK(spatial_stop(&owner, id) && !spatial_playing(&owner, id));
++    const std::uint32_t far = spatial_play(&owner, steady_wav(1, 48000, 16384, 0, 4800), 0.0, 400.0, 0.0, Reach{});
++    std::fill(out.begin(), out.end(), 0.0f);
++    host_mix(out.data(), 480u, 48000u);
++    CHECK(far != 0u && out[958] == 0.0f && out[959] == 0.0f); // past "far": silent
++    spatial_stop_all(&owner);
++    CHECK(!spatial_playing(&owner, far));
++    spatial_shutdown();
++}
++#endif
++
+ } // namespace
+ 
+ int main()
+@@ -329,6 +420,9 @@ int main()
+     test_filter_frequency();
+     test_wav_reader();
+     test_room_and_shutdown();
++#if defined(__linux__)
++    test_linux_host_mix();
++#endif
+     if (g_failures != 0) {
+         std::fprintf(stderr, "spatial_audio_tests: %d check(s) failed\n", g_failures);
+         return 1;

@@ -1,0 +1,16 @@
+# PlayStation pads for nativ64: lets the user at the seat write a DualSense's effects
+# (adaptive triggers, light bar) and read the touchpad click of a DualSense, DualSense Edge
+# or DualShock 4. USB (bus 0003) and Bluetooth (bus 0005).
+#
+# Install (as root), then reconnect the pad:
+#   install -m 644 70-nativ64-dualsense.rules /etc/udev/rules.d/
+#   udevadm control --reload-rules
+#   udevadm trigger
+
+# The pad's raw HID node.
+SUBSYSTEM=="hidraw", KERNELS=="0003:054C:0CE6.*|0005:054C:0CE6.*|0003:054C:0DF2.*|0005:054C:0DF2.*", TAG+="uaccess"
+SUBSYSTEM=="hidraw", KERNELS=="0003:054C:05C4.*|0005:054C:05C4.*|0003:054C:09CC.*|0005:054C:09CC.*|0003:054C:0BA0.*", TAG+="uaccess"
+
+# The touchpad's own input node.
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", KERNELS=="0003:054C:0CE6.*|0005:054C:0CE6.*|0003:054C:0DF2.*|0005:054C:0DF2.*", TAG+="uaccess"
+SUBSYSTEM=="input", KERNEL=="event*", ENV{ID_INPUT_TOUCHPAD}=="1", KERNELS=="0003:054C:05C4.*|0005:054C:05C4.*|0003:054C:09CC.*|0005:054C:09CC.*|0003:054C:0BA0.*", TAG+="uaccess"

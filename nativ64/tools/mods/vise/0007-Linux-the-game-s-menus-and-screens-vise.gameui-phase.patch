@@ -1,0 +1,3035 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 15:49:31 +0000
+Subject: [PATCH 07/11] Linux: the game's menus and screens (vise.gameui),
+ phase 1
+
+Every game function the game UI calls or is called as now has the Windows x64
+convention on Linux (VISE_GAME_ABI: ms_abi there, nothing on Windows): the 68
+game functions of GameUiGame, the 39 detours, the text entries' vtable, and
+every game call and trampoline in game_ui.cpp; VISE's own callbacks keep the
+host's. The Linux core starts the runtime and installs, with the prologues
+core_dll.cpp checks, the text lookup and alert button hooks, the four pause
+menu hooks and the two settings hooks; it publishes the table to the Luau
+plugin and vise_core_get_gameui_api, ticks it on the game thread, routes
+plugins' pause entries into the game's pause menu, and takes everything out
+in reverse at shutdown. The phone, map, radio and pictures stay off.
+
+hook_memory::write_code parks threads that enter the function on a jump to
+itself while a long patch is written.
+
+Tests: the game UI, Luau and plugin hook suites run on Linux with the fakes in
+the game's convention; all 154 VISE tests pass.
+---
+ adapters/linux_preload/linux_core_preload.cpp | 399 ++++++++++++++++++
+ core/include/vise/game_ui_runtime.hpp         | 218 +++++-----
+ core/src/game_ui.cpp                          | 366 ++++++++--------
+ core/src/hook_memory_linux.cpp                |  21 +-
+ hosts/test-host/game_ui_tests.cpp             | 194 ++++-----
+ hosts/test-host/plugin_hook_tests.cpp         |  27 +-
+ plugins/luau/tests/luau_ecosystem_tests.cpp   |  42 +-
+ 7 files changed, 850 insertions(+), 417 deletions(-)
+
+diff --git a/adapters/linux_preload/linux_core_preload.cpp b/adapters/linux_preload/linux_core_preload.cpp
+index 6099043..1c97225 100644
+--- a/adapters/linux_preload/linux_core_preload.cpp
++++ b/adapters/linux_preload/linux_core_preload.cpp
+@@ -11,6 +11,9 @@
+ #include <vise/core_config.hpp>
+ #include <vise/core_runtime.h>
+ #include <vise/fault_guard.hpp>
++#include <vise/game_ui_runtime.hpp>
++#include <vise/inline_hook.hpp>
++#include <vise/jump_hook.hpp>
+ #include <vise/log_history.hpp>
+ #include <vise/native_registry.hpp>
+ #include <vise/offline_core.hpp>
+@@ -166,6 +169,21 @@ std::atomic<bool> g_skip_tls_check{false};
+ 
+ std::mutex g_core_dispatch_mutex{};
+ 
++<<<<<<< HEAD
++=======
++// The game's own menus and screens (vise.gameui): the runtime the hooks below feed and the game
++// thread ticks; its table goes to the Luau plugin and vise_core_get_gameui_api.
++vise::core::GameUiRuntime g_game_ui{};
++std::atomic<bool> g_game_ui_published{false};
++
++// The Linux overlay host (see overlay_frame): the core it reaches and the host's draw table.
++std::mutex g_overlay_mutex{};
++std::atomic<vise::offline::Core*> g_overlay_core{nullptr};
++vise_luau_ui_bridge_v1 g_ui_bridge{};
++std::atomic<bool> g_ui_bridge_set{false};
++std::atomic<int> g_input_capture{0};
++
++>>>>>>> 8f9c74a (Linux: the game's menus and screens (vise.gameui), phase 1)
+ struct LiveScriptBridge {
+     std::atomic<bool> active{false};
+     std::atomic<uint32_t> in_detour{0u};
+@@ -286,6 +304,61 @@ bool has_valid_title_thread_tls() noexcept
+ #endif
+ }
+ 
++// The game image the game UI reads (set before init_game_ui).
++std::atomic<uint64_t> g_title_image_base{0u};
++std::atomic<uint32_t> g_title_image_size{0u};
++
++// Stricter than the TLS check: this thread must also be running a script with a handler, which
++// the title's prompt register native reads unchecked. As core_dll.cpp's probe: the title's TLS
++// block (its PE _tls_index slot, else any of 128), its script machine at +0x1478, the machine's
++// vtable inside the image, its record, a record not done (state 7) and with a handler.
++bool has_valid_title_script() noexcept
++{
++#if defined(__linux__) && defined(__x86_64__) && defined(SYS_arch_prctl) && defined(ARCH_GET_GS)
++    unsigned long gs_base = 0u;
++    if (syscall(SYS_arch_prctl, ARCH_GET_GS, &gs_base) != 0 || gs_base == 0u)
++        return false;
++    uint64_t tls_array = 0u;
++    if (!safe_read_self_memory(static_cast<uint64_t>(gs_base) + 0x58u, &tls_array, sizeof(tls_array)) ||
++        tls_array == 0u)
++        return false;
++    const uint64_t image_base = g_title_image_base.load(std::memory_order_acquire);
++    const uint32_t image_size = g_title_image_size.load(std::memory_order_acquire);
++    const auto check_slot = [&](int32_t slot) noexcept -> bool {
++        if (slot < 0 || slot >= 128)
++            return false;
++        uint64_t block = 0u, machine = 0u, vtbl = 0u, record = 0u, handler = 0u;
++        uint32_t state = 0u;
++        if (!safe_read_self_memory(tls_array + static_cast<uint64_t>(slot) * 8u, &block, sizeof(block)) ||
++            block < 0x10000u || !safe_read_self_memory(block + 0x1478u, &machine, sizeof(machine)) ||
++            machine < 0x10000u || !safe_read_self_memory(machine, &vtbl, sizeof(vtbl)))
++            return false;
++        if (image_base != 0u && image_size != 0u && (vtbl < image_base || vtbl >= image_base + image_size))
++            return false;
++        if (!safe_read_self_memory(machine + 0x8u, &record, sizeof(record)) || record < 0x10000u ||
++            !safe_read_self_memory(record + 0x344u, &state, sizeof(state)) || state == 7u ||
++            !safe_read_self_memory(record + 0x378u, &handler, sizeof(handler)))
++            return false;
++        return handler != 0u;
++    };
++    int32_t index = -1;
++    uint32_t raw = 0u;
++    constexpr uint64_t tls_index_rva = 0x06E08B2Cu;
++    if (image_base != 0u && tls_index_rva + sizeof(raw) <= image_size &&
++        safe_read_self_memory(image_base + tls_index_rva, &raw, sizeof(raw)) && raw < 128u)
++        index = static_cast<int32_t>(raw);
++    if (check_slot(index))
++        return true;
++    for (int32_t slot = 0; slot < 128; ++slot) {
++        if (slot != index && check_slot(slot))
++            return true;
++    }
++    return false;
++#else
++    return false;
++#endif
++}
++
+ // -----------------------------------------------------------------------------
+ // Fault-tolerant live .pdata scanning & native hash verification
+ // -----------------------------------------------------------------------------
+@@ -549,6 +622,8 @@ vise_status_t live_gta6_native_trampoline(void* user,
+     return VISE_OK;
+ }
+ 
++void log_game_ui_message(void*, const char* text) noexcept;
++
+ void VISE_MS_ABI script_tick_detour(void* script_thread)
+ {
+     g_script_bridge.in_detour.fetch_add(1u, std::memory_order_acq_rel);
+@@ -624,6 +699,7 @@ void VISE_MS_ABI script_tick_detour(void* script_thread)
+                     g_script_bridge.active.load(std::memory_order_acquire) &&
+                     active_core != nullptr) {
+                     (void)active_core->dispatch(dt_seconds);
++                    vise::core::game_ui_game_thread_tick(g_game_ui);
+                 }
+             } catch (...) {
+             }
+@@ -983,6 +1059,14 @@ public:
+         }
+     }
+ 
++    void log_warning(std::string_view message) noexcept
++    {
++        try {
++            log(VISE_LOG_WARN, message);
++        } catch (...) {
++        }
++    }
++
+ private:
+     struct ProfileCatalog {
+         std::vector<vise::core::Profile> profiles;
+@@ -1266,6 +1350,198 @@ private:
+                         std::to_string(native_registry.count()) + ")");
+             }
+ 
++            // The game's menus and screens (vise.gameui), phase 1 on Linux: text keys, alert
++            // pages and prompts, pause menu rows and settings rows, as core_dll.cpp installs them
++            // (the same verified prologues). The phone, map, radio and pictures stay off here.
++            g_title_image_base.store(matched_base, std::memory_order_release);
++            g_title_image_size.store(match->identity.image_size, std::memory_order_release);
++            uint32_t game_ui_hud_verified = 0u;
++            uint32_t game_ui_hud_missing = 0u;
++            const std::string game_ui_scripts_dir =
++                path_to_utf8(root_path / utf8_to_path(config.scripts_dir));
++            (void)vise::core::init_game_ui(
++                g_game_ui, matched_base, match->identity.image_size, matched_profile->build,
++                game_ui_scripts_dir, &native_registry, &has_valid_title_thread_tls,
++                &has_valid_title_script, &log_game_ui_message, nullptr, game_ui_hud_verified,
++                game_ui_hud_missing, config.min_log_level);
++            log(VISE_LOG_INFO, "game ui: HUD symbols verified=" + std::to_string(game_ui_hud_verified) +
++                                   ", missing=" + std::to_string(game_ui_hud_missing));
++            vise::core::InlineHook text_lookup_hook{};
++            vise::core::InlineHook button_event_hook{};
++            vise::core::JumpHook pause_parse_hook{};
++            vise::core::JumpHook pause_attach_hook{};
++            vise::core::JumpHook pause_send_hook{};
++            vise::core::JumpHook pause_route_hook{};
++            vise::core::InlineHook settings_count_hook{};
++            vise::core::InlineHook settings_change_hook{};
++            const auto game_at = [matched_base](uint32_t rva) {
++                return reinterpret_cast<void*>(static_cast<uintptr_t>(matched_base + rva));
++            };
++            bool text_hook_ok = false;
++            bool button_hook_ok = false;
++            if (g_game_ui.page_symbols_ok) {
++                constexpr std::array<uint8_t, 16> text_prologue = {
++                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
++                    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x78,
++                };
++                constexpr std::array<uint8_t, 16> button_prologue = {
++                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54,
++                    0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x38,
++                };
++                std::string hook_error;
++                std::atomic<void*> text_trampoline{nullptr};
++                if (text_lookup_hook.install(game_at(0x37580D0u),
++                                             reinterpret_cast<void*>(&vise::core::game_ui_text_lookup),
++                                             text_prologue, text_prologue.size(), &hook_error,
++                                             &text_trampoline)) {
++                    vise::core::game_ui_text_hook_install(text_trampoline.load());
++                    text_hook_ok = true;
++                    log(VISE_LOG_INFO, "game ui: text lookup hook installed");
++                } else {
++                    log(VISE_LOG_WARN, "game ui: text lookup hook not installed: " + hook_error);
++                }
++                hook_error.clear();
++                std::atomic<void*> button_trampoline{nullptr};
++                if (button_event_hook.install(game_at(0x2358620u),
++                                              reinterpret_cast<void*>(&vise::core::game_ui_button_event),
++                                              button_prologue, button_prologue.size(), &hook_error,
++                                              &button_trampoline)) {
++                    vise::core::game_ui_button_hook_install(button_trampoline.load());
++                    button_hook_ok = true;
++                    log(VISE_LOG_INFO, "game ui: alert button hook installed");
++                } else {
++                    log(VISE_LOG_WARN, "game ui: alert button hook not installed: " + hook_error);
++                }
++            }
++            vise::core::game_ui_set_text_ready(g_game_ui, text_hook_ok);
++            if (text_hook_ok && !g_game_ui.text_ready.load(std::memory_order_acquire))
++                log(VISE_LOG_WARN, "game ui text keys: off, the title's text check did not match");
++            vise::core::game_ui_set_pages_ready(g_game_ui, text_hook_ok && button_hook_ok);
++            log(VISE_LOG_INFO, std::string("game ui pages: ") +
++                                   (g_game_ui.page_ready ? "ready (text and button hooks installed)"
++                                                         : "unavailable"));
++            if (g_game_ui.pause_symbols_ok && g_game_ui.page_ready) {
++                auto& tr = vise::core::game_ui_pause_trampolines();
++                constexpr std::array<uint8_t, 19> parse_prologue = {
++                    0x55, 0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56,
++                    0x57, 0x53, 0x48, 0x81, 0xEC, 0xA8, 0x00, 0x00, 0x00,
++                };
++                constexpr std::array<uint8_t, 18> attach_prologue = {
++                    0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83,
++                    0xEC, 0x50, 0x80, 0xB9, 0x7E, 0x01, 0x00, 0x00, 0x00,
++                };
++                constexpr std::array<uint8_t, 15> send_prologue = {
++                    0x56, 0x57, 0x48, 0x83, 0xEC, 0x28, 0x48, 0x8B,
++                    0x01, 0x48, 0x89, 0xD6, 0x48, 0x89, 0xCF,
++                };
++                constexpr std::array<uint8_t, 16> route_prologue = {
++                    0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48,
++                    0x89, 0xCF, 0x48, 0x89, 0xD6, 0x8B, 0x49, 0x1C,
++                };
++                std::string hook_error;
++                const bool parse_ok = pause_parse_hook.install(
++                    game_at(0x4062610u), reinterpret_cast<void*>(&vise::core::game_ui_pause_parse_array),
++                    parse_prologue, 5u, std::nullopt, &hook_error, &tr.parse);
++                const bool attach_ok = parse_ok && pause_attach_hook.install(
++                    game_at(0x57E5AB0u), reinterpret_cast<void*>(&vise::core::game_ui_pause_attach),
++                    attach_prologue, 5u, std::nullopt, &hook_error, &tr.attach);
++                const bool send_ok = attach_ok && pause_send_hook.install(
++                    game_at(0x591110u), reinterpret_cast<void*>(&vise::core::game_ui_pause_send),
++                    send_prologue, 6u, std::nullopt, &hook_error, &tr.send);
++                const bool route_ok = send_ok && pause_route_hook.install(
++                    game_at(0x22BEE30u), reinterpret_cast<void*>(&vise::core::game_ui_pause_route),
++                    route_prologue, 7u, std::nullopt, &hook_error, &tr.route);
++                if (parse_ok && attach_ok && send_ok && route_ok) {
++                    vise::core::game_ui_set_pause_ready(g_game_ui, true);
++                } else {
++                    (void)pause_route_hook.uninstall();
++                    (void)pause_send_hook.uninstall();
++                    (void)pause_attach_hook.uninstall();
++                    (void)pause_parse_hook.uninstall();
++                    log(VISE_LOG_WARN, "game ui pause rows: not installed: " + hook_error);
++                }
++            }
++            log(VISE_LOG_INFO, std::string("game ui pause rows: ") +
++                                   (g_game_ui.pause_ready ? "ready" : "unavailable"));
++            if (g_game_ui.settings_symbols_ok && text_hook_ok) {
++                constexpr std::array<uint8_t, 19> count_prologue = {
++                    0x41, 0x56, 0x56, 0x57, 0x53, 0x48, 0x83, 0xEC, 0x28, 0x48,
++                    0x89, 0xCF, 0x48, 0x8B, 0x89, 0x20, 0x02, 0x00, 0x00,
++                };
++                constexpr std::array<uint8_t, 19> change_prologue = {
++                    0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57,
++                    0x55, 0x53, 0x48, 0x81, 0xEC, 0x38, 0x07, 0x00, 0x00,
++                };
++                std::string hook_error;
++                std::atomic<void*> count_trampoline{nullptr};
++                std::atomic<void*> change_trampoline{nullptr};
++                const bool count_ok = settings_count_hook.install(
++                    game_at(0x239E0A0u), reinterpret_cast<void*>(&vise::core::game_ui_settings_section_count),
++                    count_prologue, count_prologue.size(), &hook_error, &count_trampoline);
++                const bool change_ok = count_ok && settings_change_hook.install(
++                    game_at(0x23A7A20u), reinterpret_cast<void*>(&vise::core::game_ui_settings_value_change),
++                    change_prologue, change_prologue.size(), &hook_error, &change_trampoline);
++                if (count_ok && change_ok) {
++                    vise::core::game_ui_settings_hook_install(count_trampoline.load(),
++                                                              change_trampoline.load());
++                    vise::core::game_ui_set_settings_ready(g_game_ui, true);
++                } else {
++                    (void)settings_change_hook.uninstall();
++                    (void)settings_count_hook.uninstall();
++                    log(VISE_LOG_WARN, "game ui settings rows: not installed: " + hook_error);
++                }
++            }
++            log(VISE_LOG_INFO, std::string("game ui settings rows: ") +
++                                   (g_game_ui.settings_ready ? "ready" : "unavailable"));
++            // Plugins' pause entries (the "pause_menu" capability) become rows of the game's own
++            // pause menu.
++            bool pause_backend_set = false;
++            if (g_game_ui.pause_ready.load(std::memory_order_acquire)) {
++                const vise::offline::Core::PauseMenuBackend backend{
++                    &g_game_ui,
++                    [](void* user, std::string_view label, uint32_t* out_id) noexcept {
++                        return vise::core::game_ui_pause_plugin_row_add(
++                            *static_cast<vise::core::GameUiRuntime*>(user), label, out_id);
++                    },
++                    [](void* user, uint32_t row_id) noexcept {
++                        return vise::core::game_ui_pause_plugin_row_remove(
++                            *static_cast<vise::core::GameUiRuntime*>(user), row_id);
++                    },
++                    [](void* user, uint32_t row_id, bool page_active, bool restore_focus) noexcept {
++                        return vise::core::game_ui_pause_plugin_set_page_active(
++                            *static_cast<vise::core::GameUiRuntime*>(user), row_id, page_active,
++                            restore_focus);
++                    },
++                };
++                core.set_pause_menu_backend(&backend);
++                vise::core::game_ui_set_pause_callbacks(
++                    g_game_ui,
++                    [](void* user, uint32_t row_id) noexcept -> int32_t {
++                        return static_cast<vise::offline::Core*>(user)->dispatch_pause_select_row(row_id)
++                                   ? 1
++                                   : 0;
++                    },
++                    [](void* user, uint32_t row_id, uint32_t kind, uint64_t event_rva, void* router,
++                       void* event) noexcept -> int32_t {
++                        vise_pause_command_v1 cmd{};
++                        cmd.size = sizeof(cmd);
++                        cmd.kind = kind;
++                        cmd.event_rva = event_rva;
++                        cmd.router = router;
++                        cmd.event = event;
++                        return static_cast<vise::offline::Core*>(user)->dispatch_pause_command_row(row_id, cmd)
++                                   ? 1
++                                   : 0;
++                    },
++                    [](void* user) noexcept {
++                        static_cast<vise::offline::Core*>(user)->notify_pause_menu_rebuilt();
++                    },
++                    &core);
++                pause_backend_set = true;
++            }
++            const vise_gameui_api_v1* game_ui_api = vise::core::make_game_ui_api(g_game_ui);
++            g_game_ui_published.store(true, std::memory_order_release);
++
+             vise::offline::PluginManager manager(core, {
+                 .watch = config.enable_plugin_watch,
+                 .extension = u8".so",
+@@ -1330,6 +1606,17 @@ private:
+                 }
+             }
+ 
++            const auto luau_set_gameui_bridge =
++                manager.find_loaded_symbol<vise_luau_set_gameui_bridge_fn>(
++                    "vise_luau_set_gameui_bridge", "libvise-luau.so");
++            bool luau_gameui_bound = false;
++            if (luau_set_gameui_bridge != nullptr && game_ui_api != nullptr) {
++                luau_gameui_bound = luau_set_gameui_bridge(game_ui_api) == VISE_OK;
++                log(VISE_LOG_INFO, std::string("game ui bridge for Luau: ") +
++                                       (luau_gameui_bound ? "bound" : "refused") + " (available=" +
++                                       (g_game_ui.api.available != 0u ? "yes" : "no") + ")");
++            }
++
+             const auto publish_plugin_counts = [](vise::offline::PluginManager::Counts counts) {
+                 g_loaded_plugins.store(static_cast<uint32_t>(counts.loaded), std::memory_order_relaxed);
+                 g_failed_plugins.store(static_cast<uint32_t>(counts.failed), std::memory_order_relaxed);
+@@ -1402,6 +1689,33 @@ private:
+                 log(VISE_LOG_INFO, "script-thread inline hook uninstalled");
+             }
+ 
++<<<<<<< HEAD
++=======
++            {
++                // No overlay call reaches the core once its plugins start to unload.
++                std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
++                g_overlay_core.store(nullptr, std::memory_order_release);
++            }
++            g_input_capture.store(0, std::memory_order_relaxed);
++            // The game's UI as core_dll.cpp leaves it: the Luau table first, then the runtime,
++            // then every hook in the order they went in, reversed.
++            if (luau_gameui_bound && luau_set_gameui_bridge != nullptr)
++                (void)luau_set_gameui_bridge(nullptr);
++            g_game_ui_published.store(false, std::memory_order_release);
++            vise::core::game_ui_shutdown(g_game_ui);
++            (void)settings_change_hook.uninstall();
++            (void)settings_count_hook.uninstall();
++            (void)pause_route_hook.uninstall();
++            (void)pause_send_hook.uninstall();
++            (void)pause_attach_hook.uninstall();
++            (void)pause_parse_hook.uninstall();
++            (void)button_event_hook.uninstall();
++            (void)text_lookup_hook.uninstall();
++            if (pause_backend_set) {
++                vise::core::game_ui_set_pause_callbacks(g_game_ui, nullptr, nullptr, nullptr, nullptr);
++                core.set_pause_menu_backend(nullptr);
++            }
++>>>>>>> 8f9c74a (Linux: the game's menus and screens (vise.gameui), phase 1)
+             core.set_native_registry(nullptr);
+             log(VISE_LOG_INFO, "tick loop stopped; total_ticks=" + std::to_string(total_ticks));
+             log(VISE_LOG_INFO, "unloading plugins");
+@@ -1409,6 +1723,14 @@ private:
+             g_luau_watch_active.store(0u, std::memory_order_relaxed);
+             log(VISE_LOG_INFO, "libvise_core.so worker stopped");
+         } catch (...) {
++<<<<<<< HEAD
++=======
++            g_game_ui_published.store(false, std::memory_order_release);
++            {
++                std::lock_guard<std::mutex> overlay_lock(g_overlay_mutex);
++                g_overlay_core.store(nullptr, std::memory_order_release);
++            }
++>>>>>>> 8f9c74a (Linux: the game's menus and screens (vise.gameui), phase 1)
+             deactivate_script_hook();
+             log(VISE_LOG_ERROR, "unexpected exception in libvise_core.so worker thread");
+             g_luau_watch_active.store(0u, std::memory_order_relaxed);
+@@ -1435,6 +1757,11 @@ LinuxCoreRuntime& runtime()
+     return *instance;
+ }
+ 
++void log_game_ui_message(void*, const char* text) noexcept
++{
++    runtime().log_warning(text ? std::string_view(text) : std::string_view{});
++}
++
+ void log_runtime_fault(std::string_view prefix,
+                        const void* target,
+                        const vise::core::FaultReport& report) noexcept
+@@ -2058,4 +2385,76 @@ VISE_CORE_API uint32_t VISE_CALL vise_core_get_reloadable_plugin_count(void)
+         ? g_reloadable_plugins.load(std::memory_order_relaxed) : 0u;
+ }
+ 
++<<<<<<< HEAD
++=======
++VISE_CORE_API int VISE_CALL vise_core_set_ui_bridge(const void* bridge, uint32_t bridge_size)
++{
++    // Once: a host gives one table that lives as long as the process.
++    if (bridge == nullptr || bridge_size < sizeof(vise_luau_ui_bridge_v1))
++        return 0;
++    std::lock_guard<std::mutex> lock(g_overlay_mutex);
++    if (g_ui_bridge_set.load(std::memory_order_acquire))
++        return 0;
++    std::memcpy(&g_ui_bridge, bridge, sizeof(vise_luau_ui_bridge_v1));
++    g_ui_bridge.size = sizeof(vise_luau_ui_bridge_v1);
++    g_ui_bridge_set.store(true, std::memory_order_release);
++    return 1;
++}
++
++VISE_CORE_API int VISE_CALL vise_core_get_ui_bridge(void* out_bridge, uint32_t bridge_size)
++{
++    if (out_bridge == nullptr || bridge_size < sizeof(uint32_t) ||
++        !g_ui_bridge.size || !g_ui_bridge_set.load(std::memory_order_acquire))
++        return 0;
++    vise_luau_ui_bridge_v1 bridge = g_ui_bridge;
++    const uint32_t copy_size = bridge_size < sizeof(bridge)
++        ? bridge_size : static_cast<uint32_t>(sizeof(bridge));
++    bridge.size = copy_size;
++    std::memcpy(out_bridge, &bridge, copy_size);
++    return 1;
++}
++
++VISE_CORE_API int VISE_CALL vise_core_overlay_frame(int overlay_open)
++{
++    try {
++        return overlay_frame(overlay_open);
++    } catch (...) {
++        return 0;
++    }
++}
++
++VISE_CORE_API int VISE_CALL vise_core_overlay_key(uint32_t vk, int down, uint32_t modifiers)
++{
++    try {
++        return overlay_key(vk, down, modifiers);
++    } catch (...) {
++        return 0;
++    }
++}
++
++VISE_CORE_API int VISE_CALL vise_core_get_gameui_api(void* out_api, uint32_t api_size)
++{
++    if (out_api == nullptr || api_size < sizeof(uint32_t) ||
++        !g_game_ui_published.load(std::memory_order_acquire))
++        return 0;
++    const vise_gameui_api_v1& api = g_game_ui.api;
++    if (api.size == 0u || api.ctx == nullptr)
++        return 0;
++    const uint32_t copy_size = api_size < api.size ? api_size : api.size;
++    std::memcpy(out_api, &api, copy_size);
++    static_cast<vise_gameui_api_v1*>(out_api)->size = copy_size;
++    return 1;
++}
++
++VISE_CORE_API void VISE_CALL vise_core_set_input_capture(int active)
++{
++    g_input_capture.store(active != 0 ? 1 : 0, std::memory_order_relaxed);
++}
++
++VISE_CORE_API int VISE_CALL vise_core_input_capture(void)
++{
++    return g_input_capture.load(std::memory_order_relaxed);
++}
++
++>>>>>>> 8f9c74a (Linux: the game's menus and screens (vise.gameui), phase 1)
+ } // extern "C"
+diff --git a/core/include/vise/game_ui_runtime.hpp b/core/include/vise/game_ui_runtime.hpp
+index 86b6d3d..56eca30 100644
+--- a/core/include/vise/game_ui_runtime.hpp
++++ b/core/include/vise/game_ui_runtime.hpp
+@@ -20,6 +20,14 @@
+ #include <thread>
+ #include <vector>
+ 
++// Functions of the game's own code (the game calls them, or VISE calls the game's): the Windows x64
++// convention, which a Linux build has to ask for.
++#if defined(__x86_64__) && !defined(_WIN32)
++#  define VISE_GAME_ABI __attribute__((ms_abi))
++#else
++#  define VISE_GAME_ABI
++#endif
++
+ namespace vise::core {
+ 
+ // The game's texture-set store (byte-checked before use, or fakes in tests).
+@@ -46,27 +54,27 @@ struct GameTextureSetCalls {
+ // addresses in the running game (or fakes, in tests).
+ struct GameUiGame {
+     void* native_lock = nullptr;
+-    void (*lock)(void*) = nullptr;
+-    void (*unlock)(void*) = nullptr;
+-    void* (*message_manager)() = nullptr;
+-    void* (*allocate)(uint64_t) = nullptr;
+-    void (*set_string)(void*, const char*) = nullptr;
+-    uint32_t (*post)(void*, uint32_t, void*) = nullptr;
+-    void* (*ctor_type0)(void*) = nullptr;
+-    void* (*ctor_type1)(void*) = nullptr;
+-    void* (*ctor_type3)(void*) = nullptr;
+-    void* (*ctor_type4)(void*) = nullptr;
+-    void* (*ctor_type6)(void*) = nullptr;
+-    void* (*ctor_type7)(void*) = nullptr;
+-    void* (*ctor_type8)(void*) = nullptr;
+-    void* (*ctor_type11)(void*) = nullptr;
+-    void* (*ctor_type12)(void*) = nullptr;
+-    void* (*prompt_lookup)(int32_t handle) = nullptr;
+-    void (*prompt_set_text)(void* prompt, uint32_t label_hash, const char* text) = nullptr;
++    void (VISE_GAME_ABI *lock)(void*) = nullptr;
++    void (VISE_GAME_ABI *unlock)(void*) = nullptr;
++    void* (VISE_GAME_ABI *message_manager)() = nullptr;
++    void* (VISE_GAME_ABI *allocate)(uint64_t) = nullptr;
++    void (VISE_GAME_ABI *set_string)(void*, const char*) = nullptr;
++    uint32_t (VISE_GAME_ABI *post)(void*, uint32_t, void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type0)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type1)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type3)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type4)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type6)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type7)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type8)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type11)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor_type12)(void*) = nullptr;
++    void* (VISE_GAME_ABI *prompt_lookup)(int32_t handle) = nullptr;
++    void (VISE_GAME_ABI *prompt_set_text)(void* prompt, uint32_t label_hash, const char* text) = nullptr;
+ 
+     // Picture insertion (all byte-checked before use).
+     void* picture_store = nullptr; // the TxdStore object, image_base + 0x4AB42E88
+-    void* (*create_texture)(
++    void* (VISE_GAME_ABI *create_texture)(
+         uint64_t name,
+         const void* desc,
+         uint32_t a3,
+@@ -77,96 +85,96 @@ struct GameUiGame {
+         void* a8,
+         uint64_t a9,
+         void* existing) = nullptr;
+-    void* (*make_dictionary)(void* dictionary) = nullptr;
+-    bool (*add_texture)(void* dictionary, uint32_t texture_hash, void* texture) = nullptr;
+-    void (*register_dictionary)(
++    void* (VISE_GAME_ABI *make_dictionary)(void* dictionary) = nullptr;
++    bool (VISE_GAME_ABI *add_texture)(void* dictionary, uint32_t texture_hash, void* texture) = nullptr;
++    void (VISE_GAME_ABI *register_dictionary)(
+         void* store_slot,
+         uint32_t* out_slot,
+         uint64_t key,
+         void* dictionary) = nullptr;
+-    bool (*key_exists)(void* store, uint64_t key) = nullptr;
+-    uint32_t (*slot_holders)(void* store, uint32_t slot) = nullptr;
+-    void (*remove_slot)(void* store_slot, uint32_t slot) = nullptr;
+-    void (*release_texture)(void* texture) = nullptr;
+-    void* (*store_picture)(void* renderer, uint32_t flags, uint64_t key, uint32_t hash,
++    bool (VISE_GAME_ABI *key_exists)(void* store, uint64_t key) = nullptr;
++    uint32_t (VISE_GAME_ABI *slot_holders)(void* store, uint32_t slot) = nullptr;
++    void (VISE_GAME_ABI *remove_slot)(void* store_slot, uint32_t slot) = nullptr;
++    void (VISE_GAME_ABI *release_texture)(void* texture) = nullptr;
++    void* (VISE_GAME_ABI *store_picture)(void* renderer, uint32_t flags, uint64_t key, uint32_t hash,
+                            const void* rectangle) = nullptr;
+ 
+     // Whether the title has a text under a hash: DOES_TEXT_LABEL_EXIST's
+     // body, under the title's text lock (byte-checked before use).
+-    bool (*text_exists)(uint32_t hash) = nullptr;
++    bool (VISE_GAME_ABI *text_exists)(uint32_t hash) = nullptr;
+ 
+     // Alert-based pages (byte-checked before use).
+-    void* (*alert_manager)() = nullptr;
+-    uint64_t (*alert_push)(
++    void* (VISE_GAME_ABI *alert_manager)() = nullptr;
++    uint64_t (VISE_GAME_ABI *alert_push)(
+         void* manager,
+         uint32_t heading_hash,
+         const char* body,
+         const void* buttons,
+         uint8_t priority,
+         uint32_t background) = nullptr;
+-    void (*alert_remove)(void* manager, uint64_t handle) = nullptr;
+-    void (*alert_update)(
++    void (VISE_GAME_ABI *alert_remove)(void* manager, uint64_t handle) = nullptr;
++    void (VISE_GAME_ABI *alert_update)(
+         void* manager,
+         uint64_t handle,
+         uint32_t heading_hash,
+         const char* body) = nullptr;
+ 
+     // Pause list rows: the layout-source parser path (byte-checked before use).
+-    void (*pause_parse_array)(void* parser, void* element, void* destination) = nullptr;
+-    void* (*pause_copy_element)(void* element) = nullptr;
+-    void (*pause_insert_after)(void* element, void* previous) = nullptr;
+-    void (*pause_attach)(void* node, void* root, uint8_t first) = nullptr;
+-    void (*pause_send)(void* widget, void* message) = nullptr;
+-    int (*pause_route)(void* router, void* event) = nullptr;
++    void (VISE_GAME_ABI *pause_parse_array)(void* parser, void* element, void* destination) = nullptr;
++    void* (VISE_GAME_ABI *pause_copy_element)(void* element) = nullptr;
++    void (VISE_GAME_ABI *pause_insert_after)(void* element, void* previous) = nullptr;
++    void (VISE_GAME_ABI *pause_attach)(void* node, void* root, uint8_t first) = nullptr;
++    void (VISE_GAME_ABI *pause_send)(void* widget, void* message) = nullptr;
++    int (VISE_GAME_ABI *pause_route)(void* router, void* event) = nullptr;
+     // The title's source-element attribute lookup (the stack-panel type test).
+-    void* (*pause_find_attribute)(void* element, const char* name) = nullptr;
++    void* (VISE_GAME_ABI *pause_find_attribute)(void* element, const char* name) = nullptr;
+     // The title's own panel test: returns the widget when it can hold children.
+-    void* (*pause_is_panel)(void* node) = nullptr;
++    void* (VISE_GAME_ABI *pause_is_panel)(void* node) = nullptr;
+     // Portable hosts can inject visibility; production reads the verified screen table.
+     bool (*pause_is_open)() = nullptr;
+ 
+     // Settings rows: the native rows builder (byte-checked before use).
+-    int (*settings_section_count)(void* rows, uint32_t* count) = nullptr;
+-    void* (*settings_row_maker)(void* reference) = nullptr;
+-    void (*settings_growth)(void* section, uint32_t capacity) = nullptr;
+-    void* (*settings_section_find)(void* rows, uint32_t* hash) = nullptr;
+-    void (*settings_value_change)(void* page, void* address) = nullptr;
+-    void (*settings_row_refresh)(void* row) = nullptr;
+-    void (*settings_row_labels)(void* row) = nullptr;
++    int (VISE_GAME_ABI *settings_section_count)(void* rows, uint32_t* count) = nullptr;
++    void* (VISE_GAME_ABI *settings_row_maker)(void* reference) = nullptr;
++    void (VISE_GAME_ABI *settings_growth)(void* section, uint32_t capacity) = nullptr;
++    void* (VISE_GAME_ABI *settings_section_find)(void* rows, uint32_t* hash) = nullptr;
++    void (VISE_GAME_ABI *settings_value_change)(void* page, void* address) = nullptr;
++    void (VISE_GAME_ABI *settings_row_refresh)(void* row) = nullptr;
++    void (VISE_GAME_ABI *settings_row_labels)(void* row) = nullptr;
+ 
+     // Radio registry (audRadioAudioEntity, byte-checked before use). The
+     // wheel reads this table; the parsed StationList is not the draw source.
+     void** radio_manager_global = nullptr;
+-    void* (*radio_station_alloc)(uint64_t size) = nullptr;
+-    void* (*radio_station_ctor)(void* station, const void* descriptor) = nullptr;
+-    void (*radio_station_init)(void* station) = nullptr;
++    void* (VISE_GAME_ABI *radio_station_alloc)(uint64_t size) = nullptr;
++    void* (VISE_GAME_ABI *radio_station_ctor)(void* station, const void* descriptor) = nullptr;
++    void (VISE_GAME_ABI *radio_station_init)(void* station) = nullptr;
+ 
+     // Phone script objects (byte-checked before use). Every field address is
+     // the object's class pointer plus 8; the hooks supply the home object.
+     void* phone_lock_object = nullptr;
+-    void (*phone_lock)(void*) = nullptr;
+-    void (*phone_unlock)(void*) = nullptr;
+-    void (*phone_notify_field)(void*) = nullptr;
+-    void (*phone_notify_cleared)(void*) = nullptr;
+-    void (*phone_notify_appended)(void*) = nullptr;
+-    void (*phone_notify_removed)(void*, uint32_t) = nullptr;
+-    void (*phone_new)(void** out, void* klass) = nullptr;
+-    void (*phone_array_store)(void* array, uint32_t index, void* value) = nullptr;
+-    void* (*phone_new_array)(uint32_t length, uint32_t room, void* klass) = nullptr;
+-    void* (*phone_resolve_ui_handle)(uint32_t handle) = nullptr;
++    void (VISE_GAME_ABI *phone_lock)(void*) = nullptr;
++    void (VISE_GAME_ABI *phone_unlock)(void*) = nullptr;
++    void (VISE_GAME_ABI *phone_notify_field)(void*) = nullptr;
++    void (VISE_GAME_ABI *phone_notify_cleared)(void*) = nullptr;
++    void (VISE_GAME_ABI *phone_notify_appended)(void*) = nullptr;
++    void (VISE_GAME_ABI *phone_notify_removed)(void*, uint32_t) = nullptr;
++    void (VISE_GAME_ABI *phone_new)(void** out, void* klass) = nullptr;
++    void (VISE_GAME_ABI *phone_array_store)(void* array, uint32_t index, void* value) = nullptr;
++    void* (VISE_GAME_ABI *phone_new_array)(uint32_t length, uint32_t room, void* klass) = nullptr;
++    void* (VISE_GAME_ABI *phone_resolve_ui_handle)(uint32_t handle) = nullptr;
+     uint32_t (*phone_vm_thread_id)() = nullptr;
+     uint64_t (*phone_vm_heap_id)() = nullptr;
+     const void* phone_binding_registry = nullptr;
+     const uint64_t* phone_young_base = nullptr;
+     const uint64_t* phone_old_base = nullptr;
+     const uint64_t* phone_cards = nullptr;
+-    void (*phone_item_source_bind)(
++    void (VISE_GAME_ABI *phone_item_source_bind)(
+         void* src_plus_8,
+         uint32_t global_index,
+         uint32_t slot_index,
+         uint32_t list_index,
+         uint32_t prefab_type) = nullptr;
+-    void (*phone_item_source_reset)(
++    void (VISE_GAME_ABI *phone_item_source_reset)(
+         void* src_plus_8,
+         uint32_t new_count,
+         int32_t scroll_mode) = nullptr;
+@@ -188,17 +196,17 @@ struct GameUiGame {
+     // Pause-map filter rows and nested groups (byte-checked before use).
+     const uint64_t* map_type_class_global = nullptr;
+     const void* const* map_blip_pool = nullptr;
+-    void (*map_context_cmd)(void* cell) = nullptr;
++    void (VISE_GAME_ABI *map_context_cmd)(void* cell) = nullptr;
+     const uint32_t* map_ctx_stack_room = nullptr;
+     uint32_t* map_ctx_stack_count = nullptr;
+     uint32_t* const* map_ctx_stack_keys = nullptr;
+     void* map_ctx_pair_lock = nullptr;
+     uint32_t* map_ctx_pair_new = nullptr;
+     uint32_t* map_ctx_pair_old = nullptr;
+-    void (*map_ctx_lock_enter)(void* lock) = nullptr;
+-    void (*map_ctx_lock_leave)(void* lock) = nullptr;
+-    void (*map_first_filter)() = nullptr;
+-    void (*map_second_filter)() = nullptr;
++    void (VISE_GAME_ABI *map_ctx_lock_enter)(void* lock) = nullptr;
++    void (VISE_GAME_ABI *map_ctx_lock_leave)(void* lock) = nullptr;
++    void (VISE_GAME_ABI *map_first_filter)() = nullptr;
++    void (VISE_GAME_ABI *map_second_filter)() = nullptr;
+     const void* map_image_element_vtable = nullptr;
+ };
+ 
+@@ -1010,15 +1018,15 @@ void game_ui_page_events_reset() noexcept;
+ 
+ // Detours for the pause list and the Settings rows. Installed by the core only
+ // after the address table and the data vtables byte-match for the build.
+-extern "C" void VISE_CALL game_ui_pause_parse_array(
++extern "C" void VISE_GAME_ABI game_ui_pause_parse_array(
+     void* parser, void* element, void* destination) noexcept;
+-extern "C" void VISE_CALL game_ui_pause_attach(
++extern "C" void VISE_GAME_ABI game_ui_pause_attach(
+     void* node, void* root, uint8_t first) noexcept;
+-extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexcept;
+-extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept;
+-extern "C" int VISE_CALL game_ui_settings_section_count(
++extern "C" void VISE_GAME_ABI game_ui_pause_send(void* widget, void* message) noexcept;
++extern "C" int VISE_GAME_ABI game_ui_pause_route(void* router, void* event) noexcept;
++extern "C" int VISE_GAME_ABI game_ui_settings_section_count(
+     void* rows, uint32_t* count) noexcept;
+-extern "C" void VISE_CALL game_ui_settings_value_change(
++extern "C" void VISE_GAME_ABI game_ui_settings_value_change(
+     void* page, void* address) noexcept;
+ 
+ struct GameUiPictureTrampolines {
+@@ -1028,32 +1036,32 @@ struct GameUiPictureTrampolines {
+ };
+ GameUiPictureTrampolines& game_ui_picture_trampolines() noexcept;
+ 
+-extern "C" void* VISE_CALL game_ui_asset_override(
++extern "C" void* VISE_GAME_ABI game_ui_asset_override(
+     void* context,
+     void* data,
+     uint64_t asset_key,
+     void* place) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_picture_ready(const void* reference) noexcept;
+-extern "C" void VISE_CALL game_ui_picture_size(float* out_size, uint64_t key) noexcept;
+-extern "C" void VISE_CALL game_ui_radio_parser(void* parser, void* storage_field) noexcept;
+-extern "C" void** VISE_CALL game_ui_archive_create(void* source, void** out, uint64_t a3, void* a4,
++extern "C" uint8_t VISE_GAME_ABI game_ui_picture_ready(const void* reference) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_picture_size(float* out_size, uint64_t key) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_radio_parser(void* parser, void* storage_field) noexcept;
++extern "C" void** VISE_GAME_ABI game_ui_archive_create(void* source, void** out, uint64_t a3, void* a4,
+                                                    void* a5, uint64_t a6, uint64_t a7) noexcept;
+-extern "C" void** VISE_CALL game_ui_archive_create_plain(void* source, void** out, void* a3,
++extern "C" void** VISE_GAME_ABI game_ui_archive_create_plain(void* source, void** out, void* a3,
+                                                          void* a4) noexcept;
+-extern "C" void* VISE_CALL game_ui_text_lookup(
++extern "C" void* VISE_GAME_ABI game_ui_text_lookup(
+     void* table,
+     uint32_t hash,
+     uint8_t exact,
+     void* table_found) noexcept;
+-extern "C" void VISE_CALL game_ui_button_event(void* manager, void* payload) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void* context) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void* context) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void* context) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void* context) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void* context) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* event) noexcept;
+-extern "C" void VISE_CALL game_ui_phone_item_source_request(
++extern "C" void VISE_GAME_ABI game_ui_button_event(void* manager, void* payload) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_register_object(void* cell, void* context) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_unregister_object(void* cell, void* context) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_field_changed(void* cell, void* context) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_array_cleared(void* cell, void* context) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_text_created(void* cell, void* context) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_peek_message(void* cell, void* context) noexcept;
++extern "C" uint8_t VISE_GAME_ABI game_ui_phone_event_peek(uint32_t channel, void* event) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_phone_item_source_request(
+     void* base, uint32_t start, uint32_t end) noexcept;
+ 
+ // Notifies the UI that a script field changed, under the UI lock, the way the
+@@ -1062,15 +1070,15 @@ bool game_ui_notify_field(uint64_t field) noexcept;
+ 
+ // Map styles: the title's style search, replaced whole, and the map's style
+ // set test, at its call of the set lookup.
+-extern "C" const void* VISE_CALL game_ui_map_style_search(
++extern "C" const void* VISE_GAME_ABI game_ui_map_style_search(
+     const void* table, uint16_t count, uint32_t key) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept;
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_style_shown(const void* set, uint32_t key) noexcept;
+ 
+ // Custom map blip sprites and sizing: sprite lookup replaced whole (choosing
+ // the pin's head-only record for the verified list caller) and sprite setter
+ // hooked at its aligned entry (scaling only the verified blip caller).
+-extern "C" const void* VISE_CALL game_ui_map_sprite_lookup(uint32_t key) noexcept;
+-extern "C" uint64_t VISE_CALL game_ui_map_set_sprite(
++extern "C" const void* VISE_GAME_ABI game_ui_map_sprite_lookup(uint32_t key) noexcept;
++extern "C" uint64_t VISE_GAME_ABI game_ui_map_set_sprite(
+     void* icon, uint32_t key, uint64_t a3, uint64_t a4) noexcept;
+ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) noexcept;
+ uint64_t game_ui_map_set_sprite_from(
+@@ -1099,25 +1107,25 @@ bool game_ui_restore_map_strip(GameUiRuntime& runtime, std::chrono::milliseconds
+ bool game_ui_map_rows_stop() noexcept;
+ void game_ui_map_rows_tick() noexcept;
+ 
+-extern "C" void VISE_CALL game_ui_map_cat_set(void* blip, uint32_t hash) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_cat_shown_0(const void* set, uint32_t hash) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_cat_shown_1(const void* set, uint32_t hash) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_0(
++extern "C" void VISE_GAME_ABI game_ui_map_cat_set(void* blip, uint32_t hash) noexcept;
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_cat_shown_0(const void* set, uint32_t hash) noexcept;
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_cat_shown_1(const void* set, uint32_t hash) noexcept;
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_shown_0(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_1(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_shown_1(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_2(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_shown_2(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_highlight(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_highlight(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept;
+-extern "C" const void* VISE_CALL game_ui_map_row_record_search(
++extern "C" const void* VISE_GAME_ABI game_ui_map_row_record_search(
+     const void* records, uint16_t count, uint32_t key) noexcept;
+-extern "C" void VISE_CALL game_ui_map_row_push(const uint32_t* key) noexcept;
+-extern "C" void VISE_CALL game_ui_map_row_colour(const void* element, uint32_t* out_colour) noexcept;
+-extern "C" void VISE_CALL game_ui_map_row_register_type(void* cell, void* context) noexcept;
+-extern "C" void VISE_CALL game_ui_map_row_event_deliver(
++extern "C" void VISE_GAME_ABI game_ui_map_row_push(const uint32_t* key) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_map_row_colour(const void* element, uint32_t* out_colour) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_map_row_register_type(void* cell, void* context) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_map_row_event_deliver(
+     const uint32_t* listener, const uint32_t* event) noexcept;
+-extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept;
++extern "C" void VISE_GAME_ABI game_ui_map_row_invoke(void* call) noexcept;
+ 
+ } // namespace vise::core
+ 
+diff --git a/core/src/game_ui.cpp b/core/src/game_ui.cpp
+index 5e35509..28d56ce 100644
+--- a/core/src/game_ui.cpp
++++ b/core/src/game_ui.cpp
+@@ -1346,7 +1346,7 @@ static_assert(sizeof(TextEntry) == 2u * sizeof(void*),
+ static_assert(std::atomic<const char*>::is_always_lock_free,
+               "TextEntry::text must be lock-free");
+ 
+-bool VISE_CALL text_entry_get(void* self, int, void* record) noexcept
++bool VISE_GAME_ABI text_entry_get(void* self, int, void* record) noexcept
+ {
+     const auto* entry = static_cast<TextEntry*>(self);
+     if (!entry || !record)
+@@ -1358,7 +1358,7 @@ bool VISE_CALL text_entry_get(void* self, int, void* record) noexcept
+     return true;
+ }
+ 
+-bool VISE_CALL text_entry_other(void*, int, void*) noexcept
++bool VISE_GAME_ABI text_entry_other(void*, int, void*) noexcept
+ {
+     return false;
+ }
+@@ -1373,7 +1373,7 @@ const void* const g_text_entry_vtable[6] = {
+ };
+ 
+ struct TextExistsCall {
+-    bool (*fn)(uint32_t) = nullptr;
++    bool (VISE_GAME_ABI *fn)(uint32_t) = nullptr;
+     uint32_t hash = 0u;
+     bool exists = false;
+ };
+@@ -1435,7 +1435,7 @@ public:
+     // characters.
+     AcquireResult acquire(
+         std::string_view text,
+-        bool (*title_has)(uint32_t),
++        bool (VISE_GAME_ABI *title_has)(uint32_t),
+         uint32_t& hash_out) noexcept
+     {
+         try {
+@@ -1486,7 +1486,7 @@ public:
+     SetResult set(
+         uint32_t hash,
+         std::string_view text,
+-        bool (*title_has)(uint32_t),
++        bool (VISE_GAME_ABI *title_has)(uint32_t),
+         bool may_claim,
+         bool over_title = false) noexcept
+     {
+@@ -1919,8 +1919,8 @@ private:
+ std::atomic<void*> g_text_original{nullptr};
+ std::atomic<void*> g_button_original{nullptr};
+ 
+-using TextLookupFn = void* (*)(void*, uint32_t, uint8_t, void*);
+-using ButtonEventFn = void (*)(void*, void*);
++using TextLookupFn = void* (VISE_GAME_ABI *)(void*, uint32_t, uint8_t, void*);
++using ButtonEventFn = void (VISE_GAME_ABI *)(void*, void*);
+ 
+ struct LongTextProbe {
+     const char* source = nullptr;
+@@ -1968,7 +1968,7 @@ bool read_page_text(const char* source, std::string& out) noexcept
+ 
+ 
+ struct LockCall {
+-    void (*fn)(void*) = nullptr;
++    void (VISE_GAME_ABI *fn)(void*) = nullptr;
+     void* lock = nullptr;
+ };
+ 
+@@ -2209,7 +2209,7 @@ void build_notice_thunk(void* user)
+     if (!manager)
+         return;
+ 
+-    void* (*ctor)(void*) = nullptr;
++    void* (VISE_GAME_ABI *ctor)(void*) = nullptr;
+     switch (build.spec.type) {
+     case 0u: ctor = game.ctor_type0; break;
+     case 1u: ctor = game.ctor_type1; break;
+@@ -3082,7 +3082,7 @@ void picture_insert_thunk(void* user)
+         auto* count = reinterpret_cast<uint32_t*>(dictionary + 0x18u);
+         if (std::atomic_ref<uint32_t>(*count).fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+             auto* const* const vtable_slots = *reinterpret_cast<void* const* const*>(dictionary);
+-            reinterpret_cast<void (*)(void*, int)>(vtable_slots[0])(dictionary, 1);
++            reinterpret_cast<void (VISE_GAME_ABI *)(void*, int)>(vtable_slots[0])(dictionary, 1);
+         }
+         game.release_texture(insert.texture);
+         insert.texture = nullptr;
+@@ -3099,7 +3099,7 @@ void picture_insert_thunk(void* user)
+         auto* count = reinterpret_cast<uint32_t*>(dictionary + 0x18u);
+         if (std::atomic_ref<uint32_t>(*count).fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+             auto* const* const vtable_slots = *reinterpret_cast<void* const* const*>(dictionary);
+-            reinterpret_cast<void (*)(void*, int)>(vtable_slots[0])(dictionary, 1);
++            reinterpret_cast<void (VISE_GAME_ABI *)(void*, int)>(vtable_slots[0])(dictionary, 1);
+         }
+         return;
+     }
+@@ -3148,7 +3148,7 @@ void picture_release_thunk(void* user)
+     if (std::atomic_ref<uint32_t>(*count).fetch_sub(1, std::memory_order_acq_rel) == 1u) {
+         auto* const* const vtable_slots =
+             *reinterpret_cast<void* const* const*>(release.dictionary);
+-        reinterpret_cast<void (*)(void*, int)>(vtable_slots[0])(release.dictionary, 1);
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, int)>(vtable_slots[0])(release.dictionary, 1);
+     }
+     void* store_slot = store;
+     game.remove_slot(&store_slot, release.slot);
+@@ -4794,7 +4794,7 @@ struct PauseAttrCall {
+ void pause_attr_thunk(void* user) noexcept
+ {
+     auto& call = *static_cast<PauseAttrCall*>(user);
+-    using FindAttribute = void* (*)(void*, const char*);
++    using FindAttribute = void* (VISE_GAME_ABI *)(void*, const char*);
+     FindAttribute find = call.runtime->game.pause_find_attribute;
+     if (!find)
+         return;
+@@ -5267,7 +5267,7 @@ bool phone_store_u64(GameUiRuntime& runtime, uint64_t field, uint64_t value) noe
+ }
+ 
+ struct PhoneNotifyCall {
+-    void (*fn)(void*) = nullptr;
++    void (VISE_GAME_ABI *fn)(void*) = nullptr;
+     uint64_t field = 0u;
+     bool ran = false;
+ };
+@@ -5295,7 +5295,7 @@ bool phone_take_lock(GameUiRuntime& runtime, bool take) noexcept
+     return true;
+ }
+ 
+-bool phone_notify_one(GameUiRuntime& runtime, void (*fn)(void*), uint64_t field) noexcept
++bool phone_notify_one(GameUiRuntime& runtime, void (VISE_GAME_ABI *fn)(void*), uint64_t field) noexcept
+ {
+     if (!field || !fn)
+         return false;
+@@ -5328,7 +5328,7 @@ bool phone_notify_removed(GameUiRuntime& runtime, uint64_t field, uint32_t index
+     if (!phone_take_lock(runtime, true))
+         return false;
+     struct RemovedCall {
+-        void (*fn)(void*, uint32_t) = nullptr;
++        void (VISE_GAME_ABI *fn)(void*, uint32_t) = nullptr;
+         uint64_t field = 0u;
+         uint32_t index = 0u;
+         bool ran = false;
+@@ -6803,7 +6803,7 @@ bool read_phone_grid(uint64_t home, PhoneGrid& grid) noexcept
+ }
+ 
+ struct PhoneNewCall {
+-    void (*fn)(void**, void*) = nullptr;
++    void (VISE_GAME_ABI *fn)(void**, void*) = nullptr;
+     void* klass = nullptr;
+     void* object = nullptr;
+     bool ran = false;
+@@ -6834,7 +6834,7 @@ bool phone_new_object(GameUiRuntime& runtime, void* klass, void*& object) noexce
+ }
+ 
+ struct PhoneStoreItemCall {
+-    void (*fn)(void*, uint32_t, void*) = nullptr;
++    void (VISE_GAME_ABI *fn)(void*, uint32_t, void*) = nullptr;
+     uint64_t array = 0u;
+     uint32_t index = 0u;
+     void* value = nullptr;
+@@ -11869,7 +11869,7 @@ void map_search_thunk(void* user)
+ 
+ struct MapShownCall {
+     GameUiRuntime* runtime = nullptr;
+-    uint8_t (*lookup)(const void*, uint32_t) = nullptr;
++    uint8_t (VISE_GAME_ABI *lookup)(const void*, uint32_t) = nullptr;
+     const void* set = nullptr;
+     uint32_t key = 0u;
+     const GameUiMapStyle* style = nullptr;
+@@ -13174,7 +13174,7 @@ bool map_rows_take_phone_lock(GameUiRuntime& runtime, bool lock, bool& faulted)
+     if (!runtime.game.phone_lock_object || !fn)
+         return false;
+     struct LockCall {
+-        void (*fn)(void*) = nullptr;
++        void (VISE_GAME_ABI *fn)(void*) = nullptr;
+         void* obj = nullptr;
+     } call{fn, runtime.game.phone_lock_object};
+     const auto rep = invoke_guarded(
+@@ -13322,7 +13322,7 @@ public:
+         if (!read_u32(klass + 0x18u, class_kind) || class_kind == 0u)
+             return false;
+         struct Call {
+-            void (*fn)(void**, void*) = nullptr;
++            void (VISE_GAME_ABI *fn)(void**, void*) = nullptr;
+             uint64_t klass = 0u;
+             void* obj = nullptr;
+         } c{runtime_.game.phone_new, klass, nullptr};
+@@ -13346,7 +13346,7 @@ public:
+         if (faulted_ || !element_class || !runtime_.game.phone_new_array)
+             return false;
+         struct Call {
+-            void* (*fn)(uint32_t, uint32_t, void*) = nullptr;
++            void* (VISE_GAME_ABI *fn)(uint32_t, uint32_t, void*) = nullptr;
+             uint32_t length = 0u;
+             uint64_t klass = 0u;
+             void* arr = nullptr;
+@@ -13441,7 +13441,7 @@ public:
+         if (faulted_ || !array || !runtime_.game.phone_array_store)
+             return false;
+         struct Call {
+-            void (*fn)(void*, uint32_t, void*) = nullptr;
++            void (VISE_GAME_ABI *fn)(void*, uint32_t, void*) = nullptr;
+             uint64_t array = 0u;
+             uint32_t index = 0u;
+             uint64_t value = 0u;
+@@ -13475,7 +13475,7 @@ public:
+         if (faulted_ || !items || !runtime_.game.phone_item_source_reset)
+             return false;
+         struct Call {
+-            void (*fn)(void*, uint32_t, int32_t) = nullptr;
++            void (VISE_GAME_ABI *fn)(void*, uint32_t, int32_t) = nullptr;
+             uint64_t src = 0u;
+             uint32_t count = 0u;
+             int32_t focus = 0;
+@@ -13500,7 +13500,7 @@ public:
+         if (faulted_ || !items || !runtime_.game.phone_item_source_bind)
+             return false;
+         struct Call {
+-            void (*fn)(void*, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
++            void (VISE_GAME_ABI *fn)(void*, uint32_t, uint32_t, uint32_t, uint32_t) = nullptr;
+             uint64_t src = 0u;
+             uint32_t index = 0u;
+             uint32_t relative = 0u;
+@@ -13526,7 +13526,7 @@ public:
+         if (faulted_ || (handle & 0x80000000u) == 0u || !runtime_.game.phone_resolve_ui_handle)
+             return 0u;
+         struct Call {
+-            void* (*fn)(uint32_t) = nullptr;
++            void* (VISE_GAME_ABI *fn)(uint32_t) = nullptr;
+             uint32_t handle = 0u;
+             uint64_t out = 0u;
+         } c{runtime_.game.phone_resolve_ui_handle, handle, 0u};
+@@ -13544,12 +13544,12 @@ public:
+     }
+ 
+ private:
+-    bool call_notify(void (*fn)(void*), uint64_t field) noexcept
++    bool call_notify(void (VISE_GAME_ABI *fn)(void*), uint64_t field) noexcept
+     {
+         if (faulted_ || !field || !fn)
+             return false;
+         struct Call {
+-            void (*fn)(void*) = nullptr;
++            void (VISE_GAME_ABI *fn)(void*) = nullptr;
+             uint64_t field = 0u;
+         } c{fn, field};
+         if (invoke_guarded(
+@@ -13667,7 +13667,7 @@ uint64_t resolve_map_source_checked(
+         return 0u;
+ 
+     struct ResolveCall {
+-        void* (*fn)(uint32_t) = nullptr;
++        void* (VISE_GAME_ABI *fn)(uint32_t) = nullptr;
+         uint32_t handle = 0u;
+         uint64_t object = 0u;
+     } rc{game.phone_resolve_ui_handle, lc.handle, 0u};
+@@ -13700,7 +13700,7 @@ bool map_call_context_command(const GameUiRuntime& runtime, uint32_t key, bool&
+     if (!runtime.game.map_context_cmd)
+         return true;
+     struct Call {
+-        void (*fn)(void*) = nullptr;
++        void (VISE_GAME_ABI *fn)(void*) = nullptr;
+         uint32_t key = 0u;
+     } c{runtime.game.map_context_cmd, key};
+     if (invoke_guarded(
+@@ -14381,23 +14381,23 @@ void fill_hud_symbols(uint64_t image_base, GameUiGame& game) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+     game.native_lock = at(hud_lock_object_rva);
+-    game.lock = reinterpret_cast<void (*)(void*)>(at(hud_lock_rva));
+-    game.unlock = reinterpret_cast<void (*)(void*)>(at(hud_unlock_rva));
+-    game.message_manager = reinterpret_cast<void* (*)()>(at(hud_manager_getter_rva));
+-    game.allocate = reinterpret_cast<void* (*)(uint64_t)>(at(hud_allocate_rva));
++    game.lock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_lock_rva));
++    game.unlock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_unlock_rva));
++    game.message_manager = reinterpret_cast<void* (VISE_GAME_ABI *)()>(at(hud_manager_getter_rva));
++    game.allocate = reinterpret_cast<void* (VISE_GAME_ABI *)(uint64_t)>(at(hud_allocate_rva));
+     game.set_string =
+-        reinterpret_cast<void (*)(void*, const char*)>(at(hud_set_string_rva));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, const char*)>(at(hud_set_string_rva));
+     game.post =
+-        reinterpret_cast<uint32_t (*)(void*, uint32_t, void*)>(at(hud_post_rva));
+-    game.ctor_type0 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type0_rva));
+-    game.ctor_type1 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type1_rva));
+-    game.ctor_type3 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type3_rva));
+-    game.ctor_type4 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type4_rva));
+-    game.ctor_type6 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type6_rva));
+-    game.ctor_type7 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type7_rva));
+-    game.ctor_type8 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type8_rva));
+-    game.ctor_type11 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type11_rva));
+-    game.ctor_type12 = reinterpret_cast<void* (*)(void*)>(at(hud_ctor_type12_rva));
++        reinterpret_cast<uint32_t (VISE_GAME_ABI *)(void*, uint32_t, void*)>(at(hud_post_rva));
++    game.ctor_type0 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type0_rva));
++    game.ctor_type1 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type1_rva));
++    game.ctor_type3 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type3_rva));
++    game.ctor_type4 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type4_rva));
++    game.ctor_type6 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type6_rva));
++    game.ctor_type7 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type7_rva));
++    game.ctor_type8 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type8_rva));
++    game.ctor_type11 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type11_rva));
++    game.ctor_type12 = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(hud_ctor_type12_rva));
+ }
+ 
+ void fill_prompt_symbols(uint64_t image_base, GameUiGame& game) noexcept
+@@ -14406,8 +14406,8 @@ void fill_prompt_symbols(uint64_t image_base, GameUiGame& game) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+     game.prompt_lookup =
+-        reinterpret_cast<void* (*)(int32_t)>(at(prompt_lookup_rva));
+-    game.prompt_set_text = reinterpret_cast<void (*)(void*, uint32_t, const char*)>(
++        reinterpret_cast<void* (VISE_GAME_ABI *)(int32_t)>(at(prompt_lookup_rva));
++    game.prompt_set_text = reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t, const char*)>(
+         at(prompt_set_text_rva));
+ }
+ 
+@@ -14418,14 +14418,14 @@ void fill_radio_registry_symbols(uint64_t image_base, GameUiGame& game) noexcept
+     };
+     game.radio_manager_global = reinterpret_cast<void**>(at(radio_manager_global_rva));
+     game.radio_station_alloc =
+-        reinterpret_cast<void* (*)(uint64_t)>(at(radio_station_alloc_rva));
+-    game.radio_station_ctor = reinterpret_cast<void* (*)(void*, const void*)>(
++        reinterpret_cast<void* (VISE_GAME_ABI *)(uint64_t)>(at(radio_station_alloc_rva));
++    game.radio_station_ctor = reinterpret_cast<void* (VISE_GAME_ABI *)(void*, const void*)>(
+         at(radio_station_ctor_rva));
+     game.radio_station_init =
+-        reinterpret_cast<void (*)(void*)>(at(radio_station_init_rva));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(radio_station_init_rva));
+     game.native_lock = at(hud_lock_object_rva);
+-    game.lock = reinterpret_cast<void (*)(void*)>(at(hud_lock_rva));
+-    game.unlock = reinterpret_cast<void (*)(void*)>(at(hud_unlock_rva));
++    game.lock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_lock_rva));
++    game.unlock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_unlock_rva));
+ }
+ 
+ [[maybe_unused]] void fill_picture_symbols(uint64_t image_base, GameUiGame& game) noexcept
+@@ -14434,22 +14434,22 @@ void fill_radio_registry_symbols(uint64_t image_base, GameUiGame& game) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+     game.picture_store = at(picture_store_rva);
+-    game.create_texture = reinterpret_cast<void* (*)(
++    game.create_texture = reinterpret_cast<void* (VISE_GAME_ABI *)(
+         uint64_t, const void*, uint32_t, uint32_t, const void*, uint32_t, uint8_t, void*,
+         uint64_t, void*)>(at(picture_create_texture_rva));
+     game.make_dictionary =
+-        reinterpret_cast<void* (*)(void*)>(at(picture_make_dictionary_rva));
+-    game.add_texture = reinterpret_cast<bool (*)(void*, uint32_t, void*)>(
++        reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(picture_make_dictionary_rva));
++    game.add_texture = reinterpret_cast<bool (VISE_GAME_ABI *)(void*, uint32_t, void*)>(
+         at(picture_add_texture_rva));
+-    game.register_dictionary = reinterpret_cast<void (*)(void*, uint32_t*, uint64_t, void*)>(
++    game.register_dictionary = reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t*, uint64_t, void*)>(
+         at(picture_register_dictionary_rva));
+     game.key_exists =
+-        reinterpret_cast<bool (*)(void*, uint64_t)>(at(picture_key_exists_rva));
++        reinterpret_cast<bool (VISE_GAME_ABI *)(void*, uint64_t)>(at(picture_key_exists_rva));
+     game.slot_holders =
+-        reinterpret_cast<uint32_t (*)(void*, uint32_t)>(at(picture_slot_holders_rva));
++        reinterpret_cast<uint32_t (VISE_GAME_ABI *)(void*, uint32_t)>(at(picture_slot_holders_rva));
+     game.remove_slot =
+-        reinterpret_cast<void (*)(void*, uint32_t)>(at(picture_remove_slot_rva));
+-    game.release_texture = reinterpret_cast<void (*)(void*)>(at(picture_release_texture_rva));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t)>(at(picture_remove_slot_rva));
++    game.release_texture = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(picture_release_texture_rva));
+ }
+ 
+ void fill_override_symbols(uint64_t image_base, GameUiGame& game) noexcept
+@@ -14457,7 +14457,7 @@ void fill_override_symbols(uint64_t image_base, GameUiGame& game) noexcept
+     const auto at = [image_base](uint32_t rva) {
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+-    game.store_picture = reinterpret_cast<void* (*)(void*, uint32_t, uint64_t, uint32_t,
++    game.store_picture = reinterpret_cast<void* (VISE_GAME_ABI *)(void*, uint32_t, uint64_t, uint32_t,
+                                                     const void*)>(at(picture_store_lookup_rva));
+ }
+ 
+@@ -14570,7 +14570,7 @@ void archive_at_thunk(void* user)
+     call.more = true;
+     if (!slots || !slots[slot])
+         return;
+-    using GetCollection = void* (*)(void*, uint32_t);
++    using GetCollection = void* (VISE_GAME_ABI *)(void*, uint32_t);
+     const auto get = reinterpret_cast<GetCollection>(
+         static_cast<uintptr_t>(base + archive_get_collection_rva));
+     void* const archive = get(table, id << 16);
+@@ -14583,14 +14583,14 @@ void archive_at_thunk(void* user)
+ void archive_name_thunk(void* user)
+ {
+     auto& call = *static_cast<ArchiveCall*>(user);
+-    using Fn = const char* (*)(void*);
++    using Fn = const char* (VISE_GAME_ABI *)(void*);
+     call.text = reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x1F0u))(call.archive);
+ }
+ 
+ void archive_open_thunk(void* user)
+ {
+     auto& call = *static_cast<ArchiveCall*>(user);
+-    using Fn = int64_t (*)(void*, const char*, bool);
++    using Fn = int64_t (VISE_GAME_ABI *)(void*, const char*, bool);
+     const auto open = reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x20u));
+     // the game finds a file by its archive's folder and its name; the bare
+     // name too, for an archive whose folder is not set yet
+@@ -14641,7 +14641,7 @@ void archive_count_thunk(void* user)
+ void archive_open_index_thunk(void* user)
+ {
+     auto& call = *static_cast<ArchiveCall*>(user);
+-    using Fn = void* (*)(void*, uint32_t);
++    using Fn = void* (VISE_GAME_ABI *)(void*, uint32_t);
+     const auto open = reinterpret_cast<Fn>(call.runtime->image_base + archive_open_index_rva);
+     void* const handle = open(call.archive, call.index);
+     call.result = handle ? static_cast<int64_t>(reinterpret_cast<intptr_t>(handle)) : -1;
+@@ -14664,7 +14664,7 @@ void archive_listed_thunk(void* user)
+ void archive_size_thunk(void* user)
+ {
+     auto& call = *static_cast<ArchiveCall*>(user);
+-    using Fn = int32_t (*)(void*, int64_t);
++    using Fn = int32_t (VISE_GAME_ABI *)(void*, int64_t);
+     call.result = reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x98u))(call.archive,
+                                                                                 call.handle);
+ }
+@@ -14672,7 +14672,7 @@ void archive_size_thunk(void* user)
+ void archive_read_thunk(void* user)
+ {
+     auto& call = *static_cast<ArchiveCall*>(user);
+-    using Fn = int32_t (*)(void*, int64_t, void*, int32_t);
++    using Fn = int32_t (VISE_GAME_ABI *)(void*, int64_t, void*, int32_t);
+     call.result = reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x50u))(
+         call.archive, call.handle, call.buffer, call.count);
+ }
+@@ -14680,7 +14680,7 @@ void archive_read_thunk(void* user)
+ void archive_close_thunk(void* user)
+ {
+     auto& call = *static_cast<ArchiveCall*>(user);
+-    using Fn = int32_t (*)(void*, int64_t);
++    using Fn = int32_t (VISE_GAME_ABI *)(void*, int64_t);
+     (void)reinterpret_cast<Fn>(archive_virtual<Fn>(call.archive, 0x88u))(call.archive,
+                                                                          call.handle);
+     call.closed = true;
+@@ -14902,14 +14902,14 @@ void txd_loaded_thunk(void* user)
+     const uint64_t base = call.runtime->image_base;
+     const auto first = read_game_global<uint32_t>(base, txd_first_index_rva);
+     const uint32_t streaming = (first + (call.index & 0x3FFFFFu)) & 0x0FFFFFFFu;
+-    using Fn = bool (*)(uint32_t);
++    using Fn = bool (VISE_GAME_ABI *)(uint32_t);
+     call.loaded = reinterpret_cast<Fn>(static_cast<uintptr_t>(base + txd_loaded_rva))(streaming);
+ }
+ 
+ void txd_request_thunk(void* user)
+ {
+     auto& call = *static_cast<TextureSetCall*>(user);
+-    using Fn = void* (*)(void*, uint32_t);
++    using Fn = void* (VISE_GAME_ABI *)(void*, uint32_t);
+     (void)reinterpret_cast<Fn>(static_cast<uintptr_t>(call.runtime->image_base +
+                                                       txd_resource_ctor_rva))(call.object,
+                                                                               call.index);
+@@ -14918,7 +14918,7 @@ void txd_request_thunk(void* user)
+ void txd_release_thunk(void* user)
+ {
+     auto& call = *static_cast<TextureSetCall*>(user);
+-    using Fn = void (*)(void*);
++    using Fn = void (VISE_GAME_ABI *)(void*);
+     reinterpret_cast<Fn>(static_cast<uintptr_t>(call.runtime->image_base +
+                                                 txd_resource_release_rva))(call.object);
+ }
+@@ -14930,7 +14930,7 @@ constexpr uint32_t ui_picture_index = 0xFFFFFFFFu;
+ void ui_picture_find_thunk(void* user)
+ {
+     auto& call = *static_cast<TextureSetCall*>(user);
+-    using Fn = const void* (*)(uint64_t);
++    using Fn = const void* (VISE_GAME_ABI *)(uint64_t);
+     call.found = reinterpret_cast<Fn>(static_cast<uintptr_t>(
+                      call.runtime->image_base + ui_picture_find_rva))(call.key) != nullptr;
+ }
+@@ -14938,7 +14938,7 @@ void ui_picture_find_thunk(void* user)
+ void ui_picture_loaded_thunk(void* user)
+ {
+     auto& call = *static_cast<TextureSetCall*>(user);
+-    using Fn = bool (*)(uint64_t);
++    using Fn = bool (VISE_GAME_ABI *)(uint64_t);
+     call.loaded = reinterpret_cast<Fn>(static_cast<uintptr_t>(call.runtime->image_base +
+                                                               ui_picture_loaded_rva))(call.key);
+ }
+@@ -14953,7 +14953,7 @@ void ui_picture_request_thunk(void* user)
+     std::memcpy(keys + 0x08, &count, sizeof(count));
+     std::memcpy(keys + 0x10, &stride, sizeof(stride));
+     std::memcpy(keys + 0x28, &call.key, sizeof(call.key));
+-    using Fn = void* (*)(void*, const void*);
++    using Fn = void* (VISE_GAME_ABI *)(void*, const void*);
+     (void)reinterpret_cast<Fn>(static_cast<uintptr_t>(
+         call.runtime->image_base + ui_picture_resource_ctor_rva))(call.object, keys);
+ }
+@@ -14961,7 +14961,7 @@ void ui_picture_request_thunk(void* user)
+ void ui_picture_release_thunk(void* user)
+ {
+     auto& call = *static_cast<TextureSetCall*>(user);
+-    using Fn = void (*)(void*);
++    using Fn = void (VISE_GAME_ABI *)(void*);
+     reinterpret_cast<Fn>(static_cast<uintptr_t>(
+         call.runtime->image_base + ui_picture_resource_release_rva))(call.object);
+ }
+@@ -15071,8 +15071,8 @@ void fill_texture_set_calls(GameUiRuntime& runtime) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(runtime.image_base + rva));
+     };
+     runtime.game.native_lock = at(hud_lock_object_rva);
+-    runtime.game.lock = reinterpret_cast<void (*)(void*)>(at(hud_lock_rva));
+-    runtime.game.unlock = reinterpret_cast<void (*)(void*)>(at(hud_unlock_rva));
++    runtime.game.lock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_lock_rva));
++    runtime.game.unlock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_unlock_rva));
+     auto& calls = runtime.game.texture_sets;
+     calls.find = &live_txd_find;
+     calls.loaded = &live_txd_loaded;
+@@ -15110,12 +15110,12 @@ void fill_page_symbols(uint64_t image_base, GameUiGame& game) noexcept
+     const auto at = [image_base](uint32_t rva) {
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+-    game.alert_manager = reinterpret_cast<void* (*)()>(at(0x53D54B0u));
+-    game.alert_push = reinterpret_cast<uint64_t (*)(
++    game.alert_manager = reinterpret_cast<void* (VISE_GAME_ABI *)()>(at(0x53D54B0u));
++    game.alert_push = reinterpret_cast<uint64_t (VISE_GAME_ABI *)(
+         void*, uint32_t, const char*, const void*, uint8_t, uint32_t)>(at(0x23598B0u));
+     game.alert_remove =
+-        reinterpret_cast<void (*)(void*, uint64_t)>(at(0x2358900u));
+-    game.alert_update = reinterpret_cast<void (*)(void*, uint64_t, uint32_t, const char*)>(
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint64_t)>(at(0x2358900u));
++    game.alert_update = reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint64_t, uint32_t, const char*)>(
+         at(0x2359A50u));
+ }
+ 
+@@ -15125,16 +15125,16 @@ void fill_pause_symbols(uint64_t image_base, GameUiGame& game) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+     game.pause_parse_array =
+-        reinterpret_cast<void (*)(void*, void*, void*)>(at(0x4062610u));
+-    game.pause_copy_element = reinterpret_cast<void* (*)(void*)>(at(0x40786E0u));
+-    game.pause_insert_after = reinterpret_cast<void (*)(void*, void*)>(at(0x4FB59E0u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*, void*)>(at(0x4062610u));
++    game.pause_copy_element = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(0x40786E0u));
++    game.pause_insert_after = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(at(0x4FB59E0u));
+     game.pause_attach =
+-        reinterpret_cast<void (*)(void*, void*, uint8_t)>(at(0x57E5AB0u));
+-    game.pause_send = reinterpret_cast<void (*)(void*, void*)>(at(0x591110u));
+-    game.pause_route = reinterpret_cast<int (*)(void*, void*)>(at(0x22BEE30u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*, uint8_t)>(at(0x57E5AB0u));
++    game.pause_send = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(at(0x591110u));
++    game.pause_route = reinterpret_cast<int (VISE_GAME_ABI *)(void*, void*)>(at(0x22BEE30u));
+     game.pause_find_attribute =
+-        reinterpret_cast<void* (*)(void*, const char*)>(at(pause_find_attribute_rva));
+-    game.pause_is_panel = reinterpret_cast<void* (*)(void*)>(at(0x593240u));
++        reinterpret_cast<void* (VISE_GAME_ABI *)(void*, const char*)>(at(pause_find_attribute_rva));
++    game.pause_is_panel = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(0x593240u));
+ }
+ 
+ void fill_settings_symbols(uint64_t image_base, GameUiGame& game) noexcept
+@@ -15143,15 +15143,15 @@ void fill_settings_symbols(uint64_t image_base, GameUiGame& game) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+     game.settings_section_count =
+-        reinterpret_cast<int (*)(void*, uint32_t*)>(at(0x239E0A0u));
+-    game.settings_row_maker = reinterpret_cast<void* (*)(void*)>(at(0x23A1050u));
+-    game.settings_growth = reinterpret_cast<void (*)(void*, uint32_t)>(at(0x22BE480u));
++        reinterpret_cast<int (VISE_GAME_ABI *)(void*, uint32_t*)>(at(0x239E0A0u));
++    game.settings_row_maker = reinterpret_cast<void* (VISE_GAME_ABI *)(void*)>(at(0x23A1050u));
++    game.settings_growth = reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t)>(at(0x22BE480u));
+     game.settings_section_find =
+-        reinterpret_cast<void* (*)(void*, uint32_t*)>(at(0x239E120u));
++        reinterpret_cast<void* (VISE_GAME_ABI *)(void*, uint32_t*)>(at(0x239E120u));
+     game.settings_value_change =
+-        reinterpret_cast<void (*)(void*, void*)>(at(0x23A7A20u));
+-    game.settings_row_refresh = reinterpret_cast<void (*)(void*)>(at(0x23A39C0u));
+-    game.settings_row_labels = reinterpret_cast<void (*)(void*)>(at(0x23A36D0u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(at(0x23A7A20u));
++    game.settings_row_refresh = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(0x23A39C0u));
++    game.settings_row_labels = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(0x23A36D0u));
+ }
+ 
+ struct DataCheckProbe {
+@@ -15194,27 +15194,27 @@ void fill_phone_symbols(uint64_t image_base, GameUiGame& game) noexcept
+         return reinterpret_cast<void*>(static_cast<uintptr_t>(image_base + rva));
+     };
+     game.phone_lock_object = at(hud_lock_object_rva);
+-    game.phone_lock = reinterpret_cast<void (*)(void*)>(at(hud_lock_rva));
+-    game.phone_unlock = reinterpret_cast<void (*)(void*)>(at(hud_unlock_rva));
++    game.phone_lock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_lock_rva));
++    game.phone_unlock = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_unlock_rva));
+     game.phone_notify_field =
+-        reinterpret_cast<void (*)(void*)>(at(0x1517F10u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(0x1517F10u));
+     game.phone_notify_cleared =
+-        reinterpret_cast<void (*)(void*)>(at(0x5A74BB0u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(0x5A74BB0u));
+     game.phone_notify_appended =
+-        reinterpret_cast<void (*)(void*)>(at(0x44D1310u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(0x44D1310u));
+     game.phone_notify_removed =
+-        reinterpret_cast<void (*)(void*, uint32_t)>(at(0x5E526E0u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t)>(at(0x5E526E0u));
+     game.phone_new =
+-        reinterpret_cast<void (*)(void**, void*)>(at(0x7CD470u));
++        reinterpret_cast<void (VISE_GAME_ABI *)(void**, void*)>(at(0x7CD470u));
+     game.phone_array_store =
+-        reinterpret_cast<void (*)(void*, uint32_t, void*)>(at(0x3DFDBB0u));
+-    game.phone_new_array = reinterpret_cast<void* (*)(uint32_t, uint32_t, void*)>(
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t, void*)>(at(0x3DFDBB0u));
++    game.phone_new_array = reinterpret_cast<void* (VISE_GAME_ABI *)(uint32_t, uint32_t, void*)>(
+         at(0xAEB590u));
+ }
+ 
+ void fill_phone_contact_symbols(uint64_t image_base, GameUiGame& game) noexcept
+ {
+-    game.phone_resolve_ui_handle = reinterpret_cast<void* (*)(uint32_t)>(
++    game.phone_resolve_ui_handle = reinterpret_cast<void* (VISE_GAME_ABI *)(uint32_t)>(
+         static_cast<uintptr_t>(image_base + phone_resolve_binding_rva));
+     game.phone_vm_thread_id = &phone_vm_thread_id;
+     game.phone_vm_heap_id = &phone_vm_heap_id;
+@@ -15231,10 +15231,10 @@ void fill_phone_contact_symbols(uint64_t image_base, GameUiGame& game) noexcept
+ void fill_phone_item_source_symbols(uint64_t image_base, GameUiGame& game) noexcept
+ {
+     game.phone_item_source_bind =
+-        reinterpret_cast<void (*)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>(
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t, uint32_t, uint32_t, uint32_t)>(
+             static_cast<uintptr_t>(image_base + phone_item_source_bind_rva));
+     game.phone_item_source_reset =
+-        reinterpret_cast<void (*)(void*, uint32_t, int32_t)>(
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t, int32_t)>(
+             static_cast<uintptr_t>(image_base + phone_item_source_reset_rva));
+ }
+ 
+@@ -15262,17 +15262,17 @@ void fill_map_rows_symbols(uint64_t image_base, GameUiGame& game) noexcept
+     };
+     game.map_type_class_global = static_cast<const uint64_t*>(at(map_type_class_rva));
+     game.map_blip_pool = static_cast<const void* const*>(at(map_blip_pool_rva));
+-    game.map_context_cmd = reinterpret_cast<void (*)(void*)>(at(map_context_cmd_rva));
++    game.map_context_cmd = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(map_context_cmd_rva));
+     game.map_ctx_stack_room = static_cast<const uint32_t*>(at(map_ctx_stack_room_rva));
+     game.map_ctx_stack_count = static_cast<uint32_t*>(at(map_ctx_stack_count_rva));
+     game.map_ctx_stack_keys = static_cast<uint32_t* const*>(at(map_ctx_stack_keys_rva));
+     game.map_ctx_pair_lock = at(map_ctx_pair_lock_rva);
+     game.map_ctx_pair_new = static_cast<uint32_t*>(at(map_ctx_pair_new_rva));
+     game.map_ctx_pair_old = static_cast<uint32_t*>(at(map_ctx_pair_old_rva));
+-    game.map_ctx_lock_enter = reinterpret_cast<void (*)(void*)>(at(hud_lock_rva));
+-    game.map_ctx_lock_leave = reinterpret_cast<void (*)(void*)>(at(hud_unlock_rva));
+-    game.map_first_filter = reinterpret_cast<void (*)()>(at(map_first_filter_rva));
+-    game.map_second_filter = reinterpret_cast<void (*)()>(at(map_second_filter_rva));
++    game.map_ctx_lock_enter = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_lock_rva));
++    game.map_ctx_lock_leave = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(at(hud_unlock_rva));
++    game.map_first_filter = reinterpret_cast<void (VISE_GAME_ABI *)()>(at(map_first_filter_rva));
++    game.map_second_filter = reinterpret_cast<void (VISE_GAME_ABI *)()>(at(map_second_filter_rva));
+     game.map_image_element_vtable = at(map_image_element_vtable_rva);
+ }
+ 
+@@ -15369,9 +15369,9 @@ bool find_override_picture(
+            height <= picture_override_max_side;
+ }
+ 
+-using AssetOverrideFn = void* (*)(void*, void*, uint64_t, void*);
+-using ReadyFn = uint8_t (*)(const void*);
+-using SizeFn = void (*)(float*, uint64_t);
++using AssetOverrideFn = void* (VISE_GAME_ABI *)(void*, void*, uint64_t, void*);
++using ReadyFn = uint8_t (VISE_GAME_ABI *)(const void*);
++using SizeFn = void (VISE_GAME_ABI *)(float*, uint64_t);
+ 
+ } // namespace
+ 
+@@ -15388,7 +15388,7 @@ void game_ui_set_override_ready(GameUiRuntime& runtime, bool ready) noexcept
+     refresh_game_ui_status(runtime);
+ }
+ 
+-extern "C" void* VISE_CALL game_ui_asset_override(
++extern "C" void* VISE_GAME_ABI game_ui_asset_override(
+     void* context,
+     void* data,
+     uint64_t asset_key,
+@@ -15409,7 +15409,7 @@ extern "C" void* VISE_CALL game_ui_asset_override(
+     return original ? original(context, data, asset_key, place) : nullptr;
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_picture_ready(const void* reference) noexcept
++extern "C" uint8_t VISE_GAME_ABI game_ui_picture_ready(const void* reference) noexcept
+ {
+     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+     if (runtime && runtime->picture_override.load(std::memory_order_acquire) && reference) {
+@@ -15438,7 +15438,7 @@ extern "C" uint8_t VISE_CALL game_ui_picture_ready(const void* reference) noexce
+     return original ? original(reference) : 0u;
+ }
+ 
+-extern "C" void VISE_CALL game_ui_picture_size(float* out_size, uint64_t key) noexcept
++extern "C" void VISE_GAME_ABI game_ui_picture_size(float* out_size, uint64_t key) noexcept
+ {
+     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+     uint64_t picture_key = 0u;
+@@ -15502,8 +15502,8 @@ bool one_archive_close(void* user, void* archive, int64_t handle)
+ 
+ std::atomic<void*> g_archive_create_original{nullptr};
+ std::atomic<void*> g_archive_create_plain_original{nullptr};
+-using ArchiveCreateFn = void** (*)(void*, void**, uint64_t, void*, void*, uint64_t, uint64_t);
+-using ArchiveCreatePlainFn = void** (*)(void*, void**, void*, void*);
++using ArchiveCreateFn = void** (VISE_GAME_ABI *)(void*, void**, uint64_t, void*, void*, uint64_t, uint64_t);
++using ArchiveCreatePlainFn = void** (VISE_GAME_ABI *)(void*, void**, void*, void*);
+ 
+ // After a factory made an archive: hand it on when it is new and of the class
+ // VISE reads.
+@@ -15806,7 +15806,7 @@ bool game_ui_archive_poll(GameUiRuntime& runtime) noexcept
+     }
+ }
+ 
+-extern "C" void** VISE_CALL game_ui_archive_create(void* source, void** out, uint64_t a3, void* a4,
++extern "C" void** VISE_GAME_ABI game_ui_archive_create(void* source, void** out, uint64_t a3, void* a4,
+                                                    void* a5, uint64_t a6, uint64_t a7) noexcept
+ {
+     const auto original =
+@@ -15818,7 +15818,7 @@ extern "C" void** VISE_CALL game_ui_archive_create(void* source, void** out, uin
+     return result;
+ }
+ 
+-extern "C" void** VISE_CALL game_ui_archive_create_plain(void* source, void** out, void* a3,
++extern "C" void** VISE_GAME_ABI game_ui_archive_create_plain(void* source, void** out, void* a3,
+                                                          void* a4) noexcept
+ {
+     const auto original = reinterpret_cast<ArchiveCreatePlainFn>(
+@@ -15864,7 +15864,7 @@ std::atomic<void*>* game_ui_archive_original(bool plain) noexcept
+ namespace {
+ 
+ std::atomic<void*> g_radio_original{nullptr};
+-using RadioParserFn = void (*)(void*, void*);
++using RadioParserFn = void (VISE_GAME_ABI *)(void*, void*);
+ 
+ void cache_radio_title_entries(
+     GameUiRuntime& runtime,
+@@ -16027,7 +16027,7 @@ void game_ui_set_radio_ready(GameUiRuntime& runtime, bool hook_installed) noexce
+     refresh_game_ui_status(runtime);
+ }
+ 
+-extern "C" void VISE_CALL game_ui_radio_parser(void* parser, void* storage_field) noexcept
++extern "C" void VISE_GAME_ABI game_ui_radio_parser(void* parser, void* storage_field) noexcept
+ {
+     const auto original =
+         reinterpret_cast<RadioParserFn>(g_radio_original.load(std::memory_order_acquire));
+@@ -16048,7 +16048,7 @@ std::atomic<void*> g_phone_text_original{nullptr};
+ std::atomic<void*> g_phone_event_original{nullptr};
+ std::atomic<void*> g_phone_item_source_original{nullptr};
+ 
+-using PhoneHandlerFn = void (*)(void*);
++using PhoneHandlerFn = void (VISE_GAME_ABI *)(void*);
+ 
+ void phone_forward(std::atomic<void*>& original, void* cell) noexcept
+ {
+@@ -16075,7 +16075,7 @@ void phone_detour_report(GameUiRuntime& runtime, const FaultReport& fault,
+     }
+ }
+ 
+-extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void*) noexcept
++extern "C" void VISE_GAME_ABI game_ui_phone_register_object(void* cell, void*) noexcept
+ {
+     phone_forward(g_phone_register_original, cell);
+     if (GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+@@ -16090,7 +16090,7 @@ extern "C" void VISE_CALL game_ui_phone_register_object(void* cell, void*) noexc
+         map_rows_on_register(*runtime, cell);
+ }
+ 
+-extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void*) noexcept
++extern "C" void VISE_GAME_ABI game_ui_phone_unregister_object(void* cell, void*) noexcept
+ {
+     phone_forward(g_phone_unregister_original, cell);
+     if (GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+@@ -16105,7 +16105,7 @@ extern "C" void VISE_CALL game_ui_phone_unregister_object(void* cell, void*) noe
+         map_rows_on_unregister(*runtime, cell);
+ }
+ 
+-extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void*) noexcept
++extern "C" void VISE_GAME_ABI game_ui_phone_field_changed(void* cell, void*) noexcept
+ {
+     phone_forward(g_phone_field_original, cell);
+     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+@@ -16117,7 +16117,7 @@ extern "C" void VISE_CALL game_ui_phone_field_changed(void* cell, void*) noexcep
+                         "game ui phone: rewriting the wallpaper faulted");
+ }
+ 
+-extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void*) noexcept
++extern "C" void VISE_GAME_ABI game_ui_phone_array_cleared(void* cell, void*) noexcept
+ {
+     phone_forward(g_phone_cleared_original, cell);
+     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+@@ -16129,7 +16129,7 @@ extern "C" void VISE_CALL game_ui_phone_array_cleared(void* cell, void*) noexcep
+                         "game ui phone: the grid clear faulted");
+ }
+ 
+-extern "C" void VISE_CALL game_ui_phone_text_created(void* cell, void*) noexcept
++extern "C" void VISE_GAME_ABI game_ui_phone_text_created(void* cell, void*) noexcept
+ {
+     phone_forward(g_phone_text_original, cell);
+     GameUiRuntime* const runtime = g_phone_runtime.load(std::memory_order_acquire);
+@@ -16146,7 +16146,7 @@ bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept;
+ void phone_select_taken_reset(GameUiRuntime& runtime) noexcept;
+ } // namespace
+ 
+-extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context) noexcept
++extern "C" void VISE_GAME_ABI game_ui_phone_peek_message(void* cell, void* context) noexcept
+ {
+     (void)invoke_guarded([](void*) { game_ui_map_rows_tick(); }, nullptr);
+     auto& original = *static_cast<std::atomic<void*>*>(context);
+@@ -16216,7 +16216,7 @@ extern "C" void VISE_CALL game_ui_phone_peek_message(void* cell, void* context)
+                 ~ResetGuard() noexcept { flag = false; }
+             } reset_guard(in_item_source_reset);
+             struct ItemSourceResetCall {
+-                void (*fn)(void*, uint32_t, int32_t);
++                void (VISE_GAME_ABI *fn)(void*, uint32_t, int32_t);
+                 PendingItemSourceReset reset;
+             } reset_call{runtime->game.phone_item_source_reset, call.pending_reset};
+             phone_detour_report(
+@@ -16388,10 +16388,10 @@ void phone_item_source_bind_checked(void* user)
+ 
+ } // namespace
+ 
+-extern "C" void VISE_CALL game_ui_phone_item_source_request(
++extern "C" void VISE_GAME_ABI game_ui_phone_item_source_request(
+     void* base, uint32_t start, uint32_t end) noexcept
+ {
+-    using RequestFn = void (*)(void*, uint32_t, uint32_t);
++    using RequestFn = void (VISE_GAME_ABI *)(void*, uint32_t, uint32_t);
+     const auto original = reinterpret_cast<RequestFn>(
+         g_phone_item_source_original.load(std::memory_order_acquire));
+     // Let the game's ItemSource<T> delegate run unclamped so it copies custom
+@@ -16541,9 +16541,9 @@ bool phone_select_take(GameUiRuntime& runtime, void* event) noexcept
+ 
+ } // namespace
+ 
+-extern "C" uint8_t VISE_CALL game_ui_phone_event_peek(uint32_t channel, void* event) noexcept
++extern "C" uint8_t VISE_GAME_ABI game_ui_phone_event_peek(uint32_t channel, void* event) noexcept
+ {
+-    using Peek = uint8_t (*)(uint32_t, void*);
++    using Peek = uint8_t (VISE_GAME_ABI *)(uint32_t, void*);
+     const auto original = reinterpret_cast<Peek>(
+         g_phone_event_original.load(std::memory_order_acquire));
+     const uint8_t present = original ? original(channel, event) : 0u;
+@@ -16580,7 +16580,7 @@ std::atomic<void*>& game_ui_map_style_test_original() noexcept
+     return g_map_style_test_original;
+ }
+ 
+-extern "C" const void* VISE_CALL game_ui_map_style_search(
++extern "C" const void* VISE_GAME_ABI game_ui_map_style_search(
+     const void* table, uint16_t count, uint32_t key) noexcept
+ {
+     if (key - map_style_first < map_style_slot_count) {
+@@ -16613,10 +16613,10 @@ extern "C" const void* VISE_CALL game_ui_map_style_search(
+     return search.found;
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_style_shown(const void* set, uint32_t key) noexcept
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_style_shown(const void* set, uint32_t key) noexcept
+ {
+     const bool our_set = map_row_category_of_set(set) != 0u;
+-    const auto lookup = reinterpret_cast<uint8_t (*)(const void*, uint32_t)>(
++    const auto lookup = reinterpret_cast<uint8_t (VISE_GAME_ABI *)(const void*, uint32_t)>(
+         g_map_style_test_original.load(std::memory_order_acquire));
+     if (!our_set && key - map_style_first >= map_style_slot_count)
+         return lookup ? lookup(set, key) : 0u;
+@@ -16662,7 +16662,7 @@ uint8_t map_cat_shown_impl(
+     const void* set,
+     uint32_t hash) noexcept
+ {
+-    const auto lookup = reinterpret_cast<uint8_t (*)(const void*, uint32_t)>(
++    const auto lookup = reinterpret_cast<uint8_t (VISE_GAME_ABI *)(const void*, uint32_t)>(
+         original_slot.load(std::memory_order_acquire));
+     uint32_t asked = hash;
+     if (hash - map_row_first < map_row_slot_count) {
+@@ -16710,7 +16710,7 @@ uint8_t map_row_search_impl(
+             }
+         }
+     }
+-    const auto search = reinterpret_cast<uint8_t (*)(
++    const auto search = reinterpret_cast<uint8_t (VISE_GAME_ABI *)(
+         const void*, uint16_t, uint32_t, uint32_t, const void**)>(
+         original_slot.load(std::memory_order_acquire));
+     return search ? search(table, count, group, key, out) : 0u;
+@@ -16750,7 +16750,7 @@ bool map_row_push_checked(GameUiRuntime& runtime, uint32_t key) noexcept
+ 
+     if (sc.bottom != key) {
+         struct LockCall {
+-            void (*fn)(void*) = nullptr;
++            void (VISE_GAME_ABI *fn)(void*) = nullptr;
+             void* lock = nullptr;
+         };
+         LockCall enter{game.map_ctx_lock_enter, game.map_ctx_pair_lock};
+@@ -16791,8 +16791,8 @@ bool map_row_push_checked(GameUiRuntime& runtime, uint32_t key) noexcept
+     }
+ 
+     struct FilterCall {
+-        void (*first)() = nullptr;
+-        void (*second)() = nullptr;
++        void (VISE_GAME_ABI *first)() = nullptr;
++        void (VISE_GAME_ABI *second)() = nullptr;
+     } fc{game.map_first_filter, game.map_second_filter};
+     if (invoke_guarded(
+             [](void* u) {
+@@ -16973,9 +16973,9 @@ void map_invoke_lay_checked(
+ 
+ } // namespace
+ 
+-extern "C" void VISE_CALL game_ui_map_cat_set(void* blip, uint32_t hash) noexcept
++extern "C" void VISE_GAME_ABI game_ui_map_cat_set(void* blip, uint32_t hash) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(void*, uint32_t)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(void*, uint32_t)>(
+         g_map_row_trampolines.cat_setter.load(std::memory_order_acquire));
+     if (!original)
+         return;
+@@ -17001,45 +17001,45 @@ extern "C" void VISE_CALL game_ui_map_cat_set(void* blip, uint32_t hash) noexcep
+     }
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_cat_shown_0(const void* set, uint32_t hash) noexcept
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_cat_shown_0(const void* set, uint32_t hash) noexcept
+ {
+     return map_cat_shown_impl(g_map_row_trampolines.cat_test_0, set, hash);
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_cat_shown_1(const void* set, uint32_t hash) noexcept
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_cat_shown_1(const void* set, uint32_t hash) noexcept
+ {
+     return map_cat_shown_impl(g_map_row_trampolines.cat_test_1, set, hash);
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_0(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_shown_0(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept
+ {
+     return map_row_search_impl(g_map_row_trampolines.first_search_0, table, count, group, key, out,
+                                false);
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_1(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_shown_1(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept
+ {
+     return map_row_search_impl(g_map_row_trampolines.first_search_1, table, count, group, key, out,
+                                false);
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_shown_2(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_shown_2(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept
+ {
+     return map_row_search_impl(g_map_row_trampolines.first_search_2, table, count, group, key, out,
+                                false);
+ }
+ 
+-extern "C" uint8_t VISE_CALL game_ui_map_row_search_highlight(
++extern "C" uint8_t VISE_GAME_ABI game_ui_map_row_search_highlight(
+     const void* table, uint16_t count, uint32_t group, uint32_t key, const void** out) noexcept
+ {
+     return map_row_search_impl(g_map_row_trampolines.second_search, table, count, group, key, out,
+                                true);
+ }
+ 
+-extern "C" const void* VISE_CALL game_ui_map_row_record_search(
++extern "C" const void* VISE_GAME_ABI game_ui_map_row_record_search(
+     const void* records, uint16_t count, uint32_t key) noexcept
+ {
+     if (key - map_row_first < map_row_slot_count) {
+@@ -17050,14 +17050,14 @@ extern "C" const void* VISE_CALL game_ui_map_row_record_search(
+             return &map_filter_set_tokens()[slot];
+         }
+     }
+-    const auto search = reinterpret_cast<const void* (*)(const void*, uint16_t, uint32_t)>(
++    const auto search = reinterpret_cast<const void* (VISE_GAME_ABI *)(const void*, uint16_t, uint32_t)>(
+         g_map_row_trampolines.record_search.load(std::memory_order_acquire));
+     return search ? search(records, count, key) : nullptr;
+ }
+ 
+-extern "C" void VISE_CALL game_ui_map_row_push(const uint32_t* key) noexcept
++extern "C" void VISE_GAME_ABI game_ui_map_row_push(const uint32_t* key) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(const uint32_t*)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(const uint32_t*)>(
+         g_map_row_trampolines.push.load(std::memory_order_acquire));
+     uint32_t value = 0u;
+     if (key && g_map_rows_used.load(std::memory_order_acquire)) {
+@@ -17089,9 +17089,9 @@ extern "C" void VISE_CALL game_ui_map_row_push(const uint32_t* key) noexcept
+         original(key);
+ }
+ 
+-extern "C" void VISE_CALL game_ui_map_row_colour(const void* element, uint32_t* out_colour) noexcept
++extern "C" void VISE_GAME_ABI game_ui_map_row_colour(const void* element, uint32_t* out_colour) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(const void*, uint32_t*)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(const void*, uint32_t*)>(
+         g_map_row_trampolines.row_colour.load(std::memory_order_acquire));
+     if (original)
+         original(element, out_colour);
+@@ -17111,7 +17111,7 @@ extern "C" void VISE_CALL game_ui_map_row_colour(const void* element, uint32_t*
+     }
+ }
+ 
+-extern "C" void VISE_CALL game_ui_map_row_register_type(void* cell, void*) noexcept
++extern "C" void VISE_GAME_ABI game_ui_map_row_register_type(void* cell, void*) noexcept
+ {
+     phone_forward(g_map_row_trampolines.register_type, cell);
+     const MapRowsDetourCall detour;
+@@ -17124,11 +17124,11 @@ extern "C" void VISE_CALL game_ui_map_row_register_type(void* cell, void*) noexc
+     }
+ }
+ 
+-extern "C" void VISE_CALL game_ui_map_row_event_deliver(
++extern "C" void VISE_GAME_ABI game_ui_map_row_event_deliver(
+     const uint32_t* listener,
+     const uint32_t* event) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(const uint32_t*, const uint32_t*)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(const uint32_t*, const uint32_t*)>(
+         g_map_row_trampolines.event_deliver.load(std::memory_order_acquire));
+     if (!g_map_rows_used.load(std::memory_order_acquire)) {
+         if (original)
+@@ -17199,9 +17199,9 @@ extern "C" void VISE_CALL game_ui_map_row_event_deliver(
+     }
+ }
+ 
+-extern "C" void VISE_CALL game_ui_map_row_invoke(void* call) noexcept
++extern "C" void VISE_GAME_ABI game_ui_map_row_invoke(void* call) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(void*)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(void*)>(
+         g_map_row_trampolines.invoke.load(std::memory_order_acquire));
+     if (!g_map_rows_used.load(std::memory_order_acquire)) {
+         if (original)
+@@ -17456,7 +17456,7 @@ void game_ui_map_set_return_addrs(uintptr_t list_ret, uintptr_t setter_ret) noex
+ 
+ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) noexcept
+ {
+-    const auto original = reinterpret_cast<const void* (VISE_CALL*)(uint32_t)>(
++    const auto original = reinterpret_cast<const void* (VISE_GAME_ABI *)(uint32_t)>(
+         g_map_sprite_lookup_original.load(std::memory_order_acquire));
+     if (!g_map_sprite_records_live.load(std::memory_order_acquire))
+         return original ? original(key) : nullptr;
+@@ -17494,7 +17494,7 @@ const void* game_ui_map_sprite_lookup_from(uint32_t key, uintptr_t caller_ret) n
+     return original ? original(key) : nullptr;
+ }
+ 
+-extern "C" const void* VISE_CALL game_ui_map_sprite_lookup(uint32_t key) noexcept
++extern "C" const void* VISE_GAME_ABI game_ui_map_sprite_lookup(uint32_t key) noexcept
+ {
+ #if defined(_MSC_VER)
+     const auto caller_ret = reinterpret_cast<uintptr_t>(_ReturnAddress());
+@@ -17507,7 +17507,7 @@ extern "C" const void* VISE_CALL game_ui_map_sprite_lookup(uint32_t key) noexcep
+ uint64_t game_ui_map_set_sprite_from(
+     void* icon, uint32_t key, uint64_t a3, uint64_t a4, uintptr_t caller_ret) noexcept
+ {
+-    const auto original = reinterpret_cast<uint64_t(VISE_CALL*)(void*, uint32_t, uint64_t, uint64_t)>(
++    const auto original = reinterpret_cast<uint64_t(VISE_GAME_ABI *)(void*, uint32_t, uint64_t, uint64_t)>(
+         g_map_sprite_setter_original.load(std::memory_order_acquire));
+     const uint64_t ret = original ? original(icon, key, a3, a4) : 0u;
+     const uintptr_t expected_ret = g_map_setter_return_addr.load(std::memory_order_acquire);
+@@ -17527,7 +17527,7 @@ uint64_t game_ui_map_set_sprite_from(
+     return ret;
+ }
+ 
+-extern "C" uint64_t VISE_CALL game_ui_map_set_sprite(
++extern "C" uint64_t VISE_GAME_ABI game_ui_map_set_sprite(
+     void* icon, uint32_t key, uint64_t a3, uint64_t a4) noexcept
+ {
+ #if defined(_MSC_VER)
+@@ -17893,11 +17893,11 @@ void game_ui_set_pause_callbacks(
+     }
+ }
+ 
+-extern "C" void VISE_CALL game_ui_pause_parse_array(
++extern "C" void VISE_GAME_ABI game_ui_pause_parse_array(
+     void* parser, void* element, void* destination) noexcept
+ {
+     const auto original =
+-        reinterpret_cast<void (*)(void*, void*, void*)>(
++        reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*, void*)>(
+             g_pause_trampolines.parse.load(std::memory_order_acquire));
+     if (!original)
+         return;
+@@ -17956,10 +17956,10 @@ extern "C" void VISE_CALL game_ui_pause_parse_array(
+     original(parser, element, destination);
+ }
+ 
+-extern "C" void VISE_CALL game_ui_pause_attach(
++extern "C" void VISE_GAME_ABI game_ui_pause_attach(
+     void* node, void* root, uint8_t first) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(void*, void*, uint8_t)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*, uint8_t)>(
+         g_pause_trampolines.attach.load(std::memory_order_acquire));
+     if (!original)
+         return;
+@@ -18020,9 +18020,9 @@ extern "C" void VISE_CALL game_ui_pause_attach(
+     original(node, root, first);
+ }
+ 
+-extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexcept
++extern "C" void VISE_GAME_ABI game_ui_pause_send(void* widget, void* message) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(void*, void*)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(
+         g_pause_trampolines.send.load(std::memory_order_acquire));
+     if (!original)
+         return;
+@@ -18086,9 +18086,9 @@ extern "C" void VISE_CALL game_ui_pause_send(void* widget, void* message) noexce
+     }
+ }
+ 
+-extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
++extern "C" int VISE_GAME_ABI game_ui_pause_route(void* router, void* event) noexcept
+ {
+-    const auto original = reinterpret_cast<int (*)(void*, void*)>(
++    const auto original = reinterpret_cast<int (VISE_GAME_ABI *)(void*, void*)>(
+         g_pause_trampolines.route.load(std::memory_order_acquire));
+     if (!original)
+         return 0;
+@@ -18202,10 +18202,10 @@ extern "C" int VISE_CALL game_ui_pause_route(void* router, void* event) noexcept
+     return result;
+ }
+ 
+-extern "C" int VISE_CALL game_ui_settings_section_count(
++extern "C" int VISE_GAME_ABI game_ui_settings_section_count(
+     void* rows, uint32_t* count) noexcept
+ {
+-    const auto original = reinterpret_cast<int (*)(void*, uint32_t*)>(
++    const auto original = reinterpret_cast<int (VISE_GAME_ABI *)(void*, uint32_t*)>(
+         g_settings_count_original.load(std::memory_order_acquire));
+     if (!original)
+         return 0;
+@@ -18249,9 +18249,9 @@ extern "C" int VISE_CALL game_ui_settings_section_count(
+     return result + build.added;
+ }
+ 
+-extern "C" void VISE_CALL game_ui_settings_value_change(void* page, void* address) noexcept
++extern "C" void VISE_GAME_ABI game_ui_settings_value_change(void* page, void* address) noexcept
+ {
+-    const auto original = reinterpret_cast<void (*)(void*, void*)>(
++    const auto original = reinterpret_cast<void (VISE_GAME_ABI *)(void*, void*)>(
+         g_settings_change_original.load(std::memory_order_acquire));
+     GameUiRuntime* const runtime = g_active_runtime.load(std::memory_order_acquire);
+     if (runtime && runtime->settings_ready.load(std::memory_order_acquire) && address) {
+@@ -18292,7 +18292,7 @@ void game_ui_page_events_reset() noexcept
+     PageEvents::instance().reset();
+ }
+ 
+-extern "C" void* VISE_CALL game_ui_text_lookup(
++extern "C" void* VISE_GAME_ABI game_ui_text_lookup(
+     void* table,
+     uint32_t hash,
+     uint8_t exact,
+@@ -18321,7 +18321,7 @@ extern "C" void* VISE_CALL game_ui_text_lookup(
+     return original ? original(table, hash, exact, table_found) : nullptr;
+ }
+ 
+-extern "C" void VISE_CALL game_ui_button_event(void* manager, void* payload) noexcept
++extern "C" void VISE_GAME_ABI game_ui_button_event(void* manager, void* payload) noexcept
+ {
+     uint64_t handle = 0u;
+     uint32_t action = 0u;
+@@ -18962,7 +18962,7 @@ bool init_game_ui(
+     uint32_t label_missing = 0u;
+     if (verify_symbols(label_symbols, std::size(label_symbols), image_base, image_size,
+                        label_verified, label_missing))
+-        runtime.game.text_exists = reinterpret_cast<bool (*)(uint32_t)>(
++        runtime.game.text_exists = reinterpret_cast<bool (VISE_GAME_ABI *)(uint32_t)>(
+             static_cast<uintptr_t>(image_base + text_exists_rva));
+ 
+     uint32_t radio_verified = 0u;
+diff --git a/core/src/hook_memory_linux.cpp b/core/src/hook_memory_linux.cpp
+index 6691621..b47d1b9 100644
+--- a/core/src/hook_memory_linux.cpp
++++ b/core/src/hook_memory_linux.cpp
+@@ -224,7 +224,26 @@ PatchResult write_code(uint8_t* site, std::span<const uint8_t> expected,
+     Writable w(lo, lo + replacement.size());
+     if (!w.ok())
+         return {"hook target could not be made writable", false};
+-    std::memcpy(site, replacement.data(), replacement.size());
++    // A thread that enters the function meanwhile waits on a jump to itself (EB FE, swapped in as
++    // part of one aligned word) while the rest is written; the first two bytes go in last.
++    const std::uintptr_t word = align_down(lo, sizeof(uint64_t));
++    const std::size_t at = lo - word;
++    if (replacement.size() > 2u && at + 2u <= sizeof(uint64_t)) {
++        const uint64_t before = read_code_word(word);
++        uint64_t spinning = before;
++        const uint8_t spin[2] = {0xEBu, 0xFEu};
++        std::memcpy(reinterpret_cast<uint8_t*>(&spinning) + at, spin, 2u);
++        if (!cas64(word, before, spinning))
++            return {"hook target bytes changed before patching", false};
++        std::memcpy(site + 2u, replacement.data() + 2u, replacement.size() - 2u);
++        __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site + replacement.size()));
++        uint64_t done = read_code_word(word);
++        const uint64_t spinning_now = done;
++        std::memcpy(reinterpret_cast<uint8_t*>(&done) + at, replacement.data(), 2u);
++        (void)cas64(word, spinning_now, done);
++    } else {
++        std::memcpy(site, replacement.data(), replacement.size());
++    }
+     __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site + replacement.size()));
+     if (!w.restore())
+         return {"hook is installed, but its page protection could not be restored", true};
+diff --git a/hosts/test-host/game_ui_tests.cpp b/hosts/test-host/game_ui_tests.cpp
+index fb22ad4..f1fb37d 100644
+--- a/hosts/test-host/game_ui_tests.cpp
++++ b/hosts/test-host/game_ui_tests.cpp
+@@ -155,24 +155,24 @@ uint32_t read_u32_test(const void* base, std::size_t offset)
+     return value;
+ }
+ 
+-void fake_lock(void* lock)
++void VISE_GAME_ABI fake_lock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "lock" : "lock?");
+     ++g_fake.lock_depth;
+ }
+ 
+-void fake_unlock(void* lock)
++void VISE_GAME_ABI fake_unlock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "unlock" : "unlock?");
+     --g_fake.lock_depth;
+ }
+ 
+-void* fake_manager()
++void* VISE_GAME_ABI fake_manager()
+ {
+     return g_fake.no_manager ? nullptr : &g_fake.manager;
+ }
+ 
+-void* fake_allocate(uint64_t size)
++void* VISE_GAME_ABI fake_allocate(uint64_t size)
+ {
+     if (size > g_fake.record.size())
+         return nullptr;
+@@ -185,12 +185,12 @@ void* fake_allocate(uint64_t size)
+     return g_fake.record.data();
+ }
+ 
+-void fake_set_string(void* field, const char* text)
++void VISE_GAME_ABI fake_set_string(void* field, const char* text)
+ {
+     g_fake.strings[offset_in_record(field)] = text ? text : "";
+ }
+ 
+-uint32_t fake_post(void* manager, uint32_t type, void* record)
++uint32_t VISE_GAME_ABI fake_post(void* manager, uint32_t type, void* record)
+ {
+     if (g_fake.fault_in_post)
+         return 0u;
+@@ -202,7 +202,7 @@ uint32_t fake_post(void* manager, uint32_t type, void* record)
+ }
+ 
+ template <uint32_t Type>
+-void* fake_ctor(void* record)
++void* VISE_GAME_ABI fake_ctor(void* record)
+ {
+     std::memset(record, 0, 0x10);
+     return record;
+@@ -216,26 +216,26 @@ bool fake_prompt_live(int32_t handle)
+            g_fake.live_prompts.end();
+ }
+ 
+-void* fake_prompt_lookup(int32_t handle)
++void* VISE_GAME_ABI fake_prompt_lookup(int32_t handle)
+ {
+     g_fake.prompt_handle = handle;
+     return fake_prompt_live(handle) ? &g_fake.prompt_object : nullptr;
+ }
+ 
+-void fake_prompt_set_text(void* prompt, uint32_t, const char* text)
++void VISE_GAME_ABI fake_prompt_set_text(void* prompt, uint32_t, const char* text)
+ {
+     if (prompt == &g_fake.prompt_object)
+         g_fake.prompt_text = text ? text : "";
+ }
+ 
+-void fake_dict_dtor(void*, int)
++void VISE_GAME_ABI fake_dict_dtor(void*, int)
+ {
+     ++g_fake.dict_dtor_calls;
+ }
+ 
+ void* g_dict_vtable[1] = {reinterpret_cast<void*>(&fake_dict_dtor)};
+ 
+-void* fake_create_texture(
++void* VISE_GAME_ABI fake_create_texture(
+     uint64_t,
+     const void* desc,
+     uint32_t,
+@@ -276,14 +276,14 @@ void* fake_create_texture(
+     return texture.data();
+ }
+ 
+-void* fake_make_dictionary(void* dictionary)
++void* VISE_GAME_ABI fake_make_dictionary(void* dictionary)
+ {
+     *reinterpret_cast<void**>(dictionary) = g_dict_vtable;
+     *reinterpret_cast<uint32_t*>(static_cast<uint8_t*>(dictionary) + 0x18u) = 1u;
+     return dictionary;
+ }
+ 
+-bool fake_add_texture(void* dictionary, uint32_t hash, void* texture)
++bool VISE_GAME_ABI fake_add_texture(void* dictionary, uint32_t hash, void* texture)
+ {
+     g_fake.added_tex_hashes.push_back(hash);
+     if (g_fake.replace_pictures) {
+@@ -298,42 +298,42 @@ bool fake_add_texture(void* dictionary, uint32_t hash, void* texture)
+     return true;
+ }
+ 
+-void fake_register_dictionary(void*, uint32_t* out_slot, uint64_t key, void*)
++void VISE_GAME_ABI fake_register_dictionary(void*, uint32_t* out_slot, uint64_t key, void*)
+ {
+     ++g_fake.register_calls;
+     g_fake.registered_keys.push_back(key);
+     *out_slot = g_fake.registered_slot;
+ }
+ 
+-bool fake_key_exists(void*, uint64_t key)
++bool VISE_GAME_ABI fake_key_exists(void*, uint64_t key)
+ {
+     return g_fake.key_exists ||
+            (g_fake.replace_pictures && g_fake.registered_keys.size() >
+                 static_cast<std::size_t>(g_fake.remove_calls) && g_fake.registered_keys.back() == key);
+ }
+ 
+-uint32_t fake_slot_holders(void*, uint32_t)
++uint32_t VISE_GAME_ABI fake_slot_holders(void*, uint32_t)
+ {
+     return g_fake.slot_holders_return;
+ }
+ 
+-void fake_remove_slot(void*, uint32_t)
++void VISE_GAME_ABI fake_remove_slot(void*, uint32_t)
+ {
+     ++g_fake.remove_calls;
+ }
+ 
+-void fake_release_texture(void*)
++void VISE_GAME_ABI fake_release_texture(void*)
+ {
+     ++g_fake.dict_dtor_calls;
+     ++g_fake.texture_release_calls;
+ }
+ 
+-void* fake_alert_manager()
++void* VISE_GAME_ABI fake_alert_manager()
+ {
+     return &g_fake.manager;
+ }
+ 
+-uint64_t fake_alert_push(
++uint64_t VISE_GAME_ABI fake_alert_push(
+     void*,
+     uint32_t heading,
+     const char* body,
+@@ -357,19 +357,19 @@ uint64_t fake_alert_push(
+     return g_fake.page_handle;
+ }
+ 
+-void fake_alert_remove(void*, uint64_t)
++void VISE_GAME_ABI fake_alert_remove(void*, uint64_t)
+ {
+     ++g_fake.page_remove_calls;
+ }
+ 
+-void fake_alert_update(void*, uint64_t, uint32_t heading, const char* body)
++void VISE_GAME_ABI fake_alert_update(void*, uint64_t, uint32_t heading, const char* body)
+ {
+     ++g_fake.page_update_calls;
+     g_fake.page_heading = heading;
+     g_fake.page_body = body ? body : "";
+ }
+ 
+-void fake_button_original(void*, void*) {}
++void VISE_GAME_ABI fake_button_original(void*, void*) {}
+ 
+ struct PauseSettingsFake {
+     int pause_copies = 0;
+@@ -400,7 +400,7 @@ struct PauseSettingsFake {
+ 
+ PauseSettingsFake g_ps;
+ 
+-void* fake_pause_copy_element(void* source)
++void* VISE_GAME_ABI fake_pause_copy_element(void* source)
+ {
+     if (g_ps.pause_copies >= static_cast<int>(g_ps.pause_copies_storage.size()))
+         return nullptr;
+@@ -409,22 +409,22 @@ void* fake_pause_copy_element(void* source)
+     return copy;
+ }
+ 
+-void fake_pause_insert_after(void*, void*)
++void VISE_GAME_ABI fake_pause_insert_after(void*, void*)
+ {
+     ++g_ps.pause_inserts;
+ }
+ 
+-void fake_pause_parse_array(void*, void*, void*)
++void VISE_GAME_ABI fake_pause_parse_array(void*, void*, void*)
+ {
+     ++g_ps.pause_parse_calls;
+ }
+ 
+-void fake_pause_attach(void*, void*, uint8_t)
++void VISE_GAME_ABI fake_pause_attach(void*, void*, uint8_t)
+ {
+     ++g_ps.pause_attach_calls;
+ }
+ 
+-void fake_pause_send(void*, void*)
++void VISE_GAME_ABI fake_pause_send(void*, void*)
+ {
+     ++g_ps.pause_send_calls;
+     if (g_ps.nested_focus_widget) {
+@@ -434,7 +434,7 @@ void fake_pause_send(void*, void*)
+     }
+ }
+ 
+-int fake_pause_route(void*, void*)
++int VISE_GAME_ABI fake_pause_route(void*, void*)
+ {
+     ++g_ps.pause_route_calls;
+     if (g_ps.focus_widget) {
+@@ -462,7 +462,7 @@ struct FakePauseAttribute {
+     uint8_t kind = 0; // 0 = string value, at attr+0x10
+ };
+ 
+-void* fake_pause_find_attribute(void*, const char* name)
++void* VISE_GAME_ABI fake_pause_find_attribute(void*, const char* name)
+ {
+     static const char stack_type[] = "rage__fwuiStackPanel";
+     static FakePauseAttribute attr{};
+@@ -470,7 +470,7 @@ void* fake_pause_find_attribute(void*, const char* name)
+     return name && std::strcmp(name, "type") == 0 ? &attr : nullptr;
+ }
+ 
+-int fake_settings_count(void* rows, uint32_t* count)
++int VISE_GAME_ABI fake_settings_count(void* rows, uint32_t* count)
+ {
+     ++g_ps.settings_count_calls;
+     (void)rows;
+@@ -479,7 +479,7 @@ int fake_settings_count(void* rows, uint32_t* count)
+     return 10;
+ }
+ 
+-void* fake_settings_row_maker(void* reference)
++void* VISE_GAME_ABI fake_settings_row_maker(void* reference)
+ {
+     ++g_ps.settings_maker_calls;
+     std::memcpy(g_ps.settings_reference.data(), reference, g_ps.settings_reference.size());
+@@ -487,13 +487,13 @@ void* fake_settings_row_maker(void* reference)
+     return g_ps.settings_row.data();
+ }
+ 
+-void fake_settings_growth(void* section, uint32_t capacity)
++void VISE_GAME_ABI fake_settings_growth(void* section, uint32_t capacity)
+ {
+     ++g_ps.settings_growth_calls;
+     *reinterpret_cast<uint32_t*>(section) = capacity;
+ }
+ 
+-void* fake_settings_section_find(void*, uint32_t* hash)
++void* VISE_GAME_ABI fake_settings_section_find(void*, uint32_t* hash)
+ {
+     ++g_ps.settings_section_find_calls;
+     if (g_ps.our_section && hash)
+@@ -501,51 +501,51 @@ void* fake_settings_section_find(void*, uint32_t* hash)
+     return g_ps.our_section;
+ }
+ 
+-void fake_settings_row_refresh(void*)
++void VISE_GAME_ABI fake_settings_row_refresh(void*)
+ {
+     ++g_ps.settings_refresh_calls;
+ }
+ 
+-void fake_settings_row_labels(void*)
++void VISE_GAME_ABI fake_settings_row_labels(void*)
+ {
+     ++g_ps.settings_labels_calls;
+ }
+ 
+-void fake_settings_value_change(void*, void*)
++void VISE_GAME_ABI fake_settings_value_change(void*, void*)
+ {
+     ++g_ps.settings_original_changes;
+ }
+ 
+-void fake_phone_lock(void* lock)
++void VISE_GAME_ABI fake_phone_lock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "phone_lock" : "phone_lock?");
+ }
+ 
+-void fake_phone_unlock(void* lock)
++void VISE_GAME_ABI fake_phone_unlock(void* lock)
+ {
+     g_fake.calls.push_back(lock == &g_fake.lock_object ? "phone_unlock" : "phone_unlock?");
+ }
+ 
+-void fake_phone_notify_field(void* field)
++void VISE_GAME_ABI fake_phone_notify_field(void* field)
+ {
+     ++g_fake.phone_notify_calls;
+     g_fake.phone_fields.push_back(reinterpret_cast<uint64_t>(field));
+ }
+ 
+-void fake_phone_notify_appended(void* field)
++void VISE_GAME_ABI fake_phone_notify_appended(void* field)
+ {
+     ++g_fake.phone_appended_calls;
+     g_fake.phone_fields.push_back(reinterpret_cast<uint64_t>(field));
+ }
+ 
+-void fake_phone_notify_removed(void* field, uint32_t index)
++void VISE_GAME_ABI fake_phone_notify_removed(void* field, uint32_t index)
+ {
+     ++g_fake.phone_removed_calls;
+     g_fake.phone_removed_index = index;
+     g_fake.phone_fields.push_back(reinterpret_cast<uint64_t>(field));
+ }
+ 
+-void fake_phone_new(void** out, void* klass)
++void VISE_GAME_ABI fake_phone_new(void** out, void* klass)
+ {
+     if (!out || g_fake.phone_pool_used >= 64u) {
+         if (out)
+@@ -559,19 +559,19 @@ void fake_phone_new(void** out, void* klass)
+     *out = slot;
+ }
+ 
+-void fake_phone_array_store(void* array, uint32_t index, void* value)
++void VISE_GAME_ABI fake_phone_array_store(void* array, uint32_t index, void* value)
+ {
+     if (!array || index >= 64u)
+         return;
+     *reinterpret_cast<void**>(static_cast<uint8_t*>(array) + 0x28u + index * 8u) = value;
+ }
+ 
+-void* fake_phone_new_array(uint32_t, uint32_t, void*)
++void* VISE_GAME_ABI fake_phone_new_array(uint32_t, uint32_t, void*)
+ {
+     return nullptr;
+ }
+ 
+-void fake_phone_original(void*) {}
++void VISE_GAME_ABI fake_phone_original(void*) {}
+ 
+ bool fake_thread_ready() noexcept
+ {
+@@ -591,18 +591,18 @@ GameUiGame fake_game();
+ constexpr uint32_t fake_title_label_hash = 0x4C41424Du;
+ char g_fake_title_text = 0;
+ 
+-bool fake_text_exists(uint32_t hash)
++bool VISE_GAME_ABI fake_text_exists(uint32_t hash)
+ {
+     return hash == fake_title_label_hash;
+ }
+ 
+-bool fake_text_missing(uint32_t)
++bool VISE_GAME_ABI fake_text_missing(uint32_t)
+ {
+     return false;
+ }
+ 
+ #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+-bool fake_text_exists_faults(uint32_t)
++bool VISE_GAME_ABI fake_text_exists_faults(uint32_t)
+ {
+ #ifdef _WIN32
+     const volatile std::uintptr_t address = 0u;
+@@ -614,7 +614,7 @@ bool fake_text_exists_faults(uint32_t)
+ }
+ #endif
+ 
+-void* fake_title_text_lookup(void*, uint32_t hash, uint8_t, void*)
++void* VISE_GAME_ABI fake_title_text_lookup(void*, uint32_t hash, uint8_t, void*)
+ {
+     return hash == fake_title_label_hash ? &g_fake_title_text : nullptr;
+ }
+@@ -2411,19 +2411,19 @@ struct LiveSets {
+     void called() { unlocked_call = unlocked_call || lock_depth != 1; }
+ } g_live;
+ 
+-void live_lock(void* object)
++void VISE_GAME_ABI live_lock(void* object)
+ {
+     if (reinterpret_cast<uintptr_t>(object) == g_live.lock_object)
+         ++g_live.lock_depth;
+ }
+ 
+-void live_unlock(void* object)
++void VISE_GAME_ABI live_unlock(void* object)
+ {
+     if (reinterpret_cast<uintptr_t>(object) == g_live.lock_object)
+         --g_live.lock_depth;
+ }
+ 
+-bool live_dictionary_loaded(uint32_t streaming_index)
++bool VISE_GAME_ABI live_dictionary_loaded(uint32_t streaming_index)
+ {
+     g_live.called();
+     g_live.streaming_index = streaming_index;
+@@ -2442,14 +2442,14 @@ void* live_resource(void* object, uint32_t vtable_rva, uint16_t kind, int32_t id
+     return object;
+ }
+ 
+-void* live_dictionary_resource(void* object, uint32_t index)
++void* VISE_GAME_ABI live_dictionary_resource(void* object, uint32_t index)
+ {
+     g_live.called();
+     ++g_live.dictionary_holds;
+     return live_resource(object, 0x06309860u, 6u, static_cast<int32_t>(index));
+ }
+ 
+-void live_dictionary_release(void* object)
++void VISE_GAME_ABI live_dictionary_release(void* object)
+ {
+     g_live.called();
+     int32_t index = 0;
+@@ -2458,7 +2458,7 @@ void live_dictionary_release(void* object)
+         --g_live.dictionary_holds;
+ }
+ 
+-const void* live_picture_find(uint64_t key)
++const void* VISE_GAME_ABI live_picture_find(uint64_t key)
+ {
+     g_live.called();
+     ++g_live.finds;
+@@ -2466,7 +2466,7 @@ const void* live_picture_find(uint64_t key)
+     return it == g_live.pictures.end() ? nullptr : &*it;
+ }
+ 
+-bool live_picture_loaded(uint64_t group)
++bool VISE_GAME_ABI live_picture_loaded(uint64_t group)
+ {
+     g_live.called();
+     return g_live.groups.count(group) != 0u && g_live.pictures[group];
+@@ -2483,7 +2483,7 @@ void live_fault()
+ }
+ 
+ // The group's id is its key's low 31 bits here, which the release gives back.
+-void* live_picture_resource(void* object, const void* keys)
++void* VISE_GAME_ABI live_picture_resource(void* object, const void* keys)
+ {
+     g_live.called();
+     if (g_live.fault_in_request)
+@@ -2501,7 +2501,7 @@ void* live_picture_resource(void* object, const void* keys)
+     return live_resource(object, 0x063098D0u, 7u, static_cast<int32_t>(key & 0x7FFFFFFFu));
+ }
+ 
+-void live_picture_release(void* object)
++void VISE_GAME_ABI live_picture_release(void* object)
+ {
+     g_live.called();
+     if (g_live.fault_in_release)
+@@ -2734,7 +2734,7 @@ bool test_text_hook()
+     auto* const* const vtable = *static_cast<void* const* const*>(entry);
+     CHECK(vtable != nullptr);
+     char record[0x30]{};
+-    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
++    const auto get_text = reinterpret_cast<bool (VISE_GAME_ABI *)(void*, int, void*)>(vtable[1]);
+     CHECK(get_text(entry, 0, record));
+     const char* text = nullptr;
+     std::memcpy(&text, record + 0x18u, sizeof(text));
+@@ -2802,7 +2802,7 @@ bool test_text_key_lifecycle()
+     CHECK(entry != nullptr);
+     auto* const* const vtable = *static_cast<void* const* const*>(entry);
+     char record[0x30]{};
+-    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
++    const auto get_text = reinterpret_cast<bool (VISE_GAME_ABI *)(void*, int, void*)>(vtable[1]);
+     CHECK(get_text(entry, 0, record));
+     CHECK(std::strcmp(*reinterpret_cast<const char**>(record + 0x18u), "PengVIn") == 0);
+ 
+@@ -2875,7 +2875,7 @@ bool test_text_key_lifecycle()
+     return true;
+ }
+ 
+-bool fake_title_has_station(uint32_t hash)
++bool VISE_GAME_ABI fake_title_has_station(uint32_t hash)
+ {
+     return hash == 0x12345678u;
+ }
+@@ -2887,7 +2887,7 @@ const char* set_text_words(uint32_t hash)
+         return nullptr;
+     auto* const* const vtable = *static_cast<void* const* const*>(entry);
+     char record[0x30]{};
+-    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
++    const auto get_text = reinterpret_cast<bool (VISE_GAME_ABI *)(void*, int, void*)>(vtable[1]);
+     if (!get_text(entry, 0, record))
+         return nullptr;
+     return *reinterpret_cast<const char**>(record + 0x18u);
+@@ -3306,10 +3306,10 @@ bool test_phone_contacts_bridge()
+     g_fake.phone_grown_array = grown_array;
+     runtime.game.phone_binding_registry = registry;
+     runtime.game.phone_vm_thread_id = []() -> uint32_t { return 10u; };
+-    runtime.game.phone_resolve_ui_handle = [](uint32_t handle) -> void* {
++    runtime.game.phone_resolve_ui_handle = [](uint32_t handle) VISE_GAME_ABI -> void* {
+         return handle == 0x80000002u ? g_fake.phone_bound_object : nullptr;
+     };
+-    runtime.game.phone_new_array = [](uint32_t length, uint32_t room, void* klass) -> void* {
++    runtime.game.phone_new_array = [](uint32_t length, uint32_t room, void* klass) VISE_GAME_ABI -> void* {
+         auto* array = g_fake.phone_grown_array;
+         if (!array || room > 8u)
+             return nullptr;
+@@ -3329,7 +3329,7 @@ bool test_phone_contacts_bridge()
+         uint64_t* result;
+         uint32_t flags = 0u;
+     };
+-    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
++    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) VISE_GAME_ABI {
+         auto* cell = static_cast<PeekCell*>(raw);
+         *cell->result = g_fake.phone_peek_has_event ? 1u : 0u;
+     })};
+@@ -3416,7 +3416,7 @@ struct FakeItemSourceState {
+ 
+ FakeItemSourceState g_item_source;
+ 
+-void fake_item_source_orig_request(void* base, uint32_t start, uint32_t end)
++void VISE_GAME_ABI fake_item_source_orig_request(void* base, uint32_t start, uint32_t end)
+ {
+     ++g_item_source.orig_request_calls;
+     g_item_source.last_orig_start = start;
+@@ -3436,7 +3436,7 @@ void fake_item_source_orig_request(void* base, uint32_t start, uint32_t end)
+     }
+ }
+ 
+-void fake_item_source_bind(
++void VISE_GAME_ABI fake_item_source_bind(
+     void* src_plus_8,
+     uint32_t global_index,
+     uint32_t slot_index,
+@@ -3451,7 +3451,7 @@ void fake_item_source_bind(
+     g_item_source.last_bind_prefab = prefab_type;
+ }
+ 
+-void fake_item_source_reset(void* src_plus_8, uint32_t new_count, int32_t scroll_mode)
++void VISE_GAME_ABI fake_item_source_reset(void* src_plus_8, uint32_t new_count, int32_t scroll_mode)
+ {
+     ++g_item_source.reset_calls;
+     g_item_source.last_reset_src = src_plus_8;
+@@ -3544,7 +3544,7 @@ bool test_phone_contacts_item_source_sync()
+         uint64_t* result;
+         uint32_t flags = 0u;
+     };
+-    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) {
++    std::atomic<void*> original{reinterpret_cast<void*>(+[](void* raw) VISE_GAME_ABI {
+         auto* cell = static_cast<PeekCell*>(raw);
+         *cell->result = 0u;
+     })};
+@@ -3575,7 +3575,7 @@ bool test_phone_contacts_item_source_sync()
+     // If the script delegate leaves a custom slot unbound, fallback binds it with 0x8C36CF96.
+     std::memset(slots, 0, sizeof(slots));
+     game_ui_phone_item_source_original().store(
+-        reinterpret_cast<void*>(+[](void*, uint32_t, uint32_t) {}), std::memory_order_release);
++        reinterpret_cast<void*>(+[](void*, uint32_t, uint32_t) VISE_GAME_ABI {}), std::memory_order_release);
+     store(base, 0x118u, 1u);
+     store(base, 0x11Cu, 2u);
+     game_ui_phone_item_source_request(base, 1u, 2u);
+@@ -4099,7 +4099,7 @@ bool test_pause_parser_detour()
+     CHECK(g_ps.pause_inserts == 1);
+ 
+ #if (defined(_WIN32) && defined(_MSC_VER)) || defined(__linux__)
+-    runtime.game.pause_copy_element = [](void*) -> void* {
++    runtime.game.pause_copy_element = [](void*) VISE_GAME_ABI -> void* {
+ #if defined(_WIN32)
+         const volatile uintptr_t unreadable_address = 0u;
+         return *reinterpret_cast<void* const volatile*>(unreadable_address);
+@@ -4550,7 +4550,7 @@ bool test_phone_app_grid()
+     CHECK(api->phone_app_poll(api->ctx, id, &opened) == VISE_ERR_NOT_SUPPORTED && opened == 0u);
+     runtime.phone_event_symbols_ok = true;
+     game_ui_set_phone_events_ready(runtime, true);
+-    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
++    const auto peek = +[](uint32_t, void*) VISE_GAME_ABI -> uint8_t { return 1u; };
+     game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+     constexpr uint32_t channel = 0xC44A10D7u;
+     uint8_t* fields = home + 8u;
+@@ -4797,7 +4797,7 @@ bool test_phone_app_clone()
+ 
+     runtime.phone_event_symbols_ok = true;
+     game_ui_set_phone_events_ready(runtime, true);
+-    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
++    const auto peek = +[](uint32_t, void*) VISE_GAME_ABI -> uint8_t { return 1u; };
+     game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+     constexpr uint32_t channel = 0xC44A10D7u;
+     uint8_t* fields = home + 8u;
+@@ -4954,7 +4954,7 @@ bool test_phone_app_multipage()
+         reinterpret_cast<void*>(&fake_phone_original));
+     game_ui_set_phone_ready(runtime, true);
+     game_ui_set_phone_events_ready(runtime, true);
+-    const auto peek = +[](uint32_t, void* ev) -> uint8_t {
++    const auto peek = +[](uint32_t, void* ev) VISE_GAME_ABI -> uint8_t {
+         if (!ev)
+             return 0u;
+         return *static_cast<const uint32_t*>(ev) != 0u ? 1u : 0u;
+@@ -6015,7 +6015,7 @@ struct FakeRadioRegistry {
+ 
+ FakeRadioRegistry g_registry;
+ 
+-void* fake_radio_alloc(uint64_t size)
++void* VISE_GAME_ABI fake_radio_alloc(uint64_t size)
+ {
+     if (size == 80u && g_registry.metadata_used < 4) {
+         return g_registry.created_metadata[static_cast<std::size_t>(g_registry.metadata_used++)]
+@@ -6028,13 +6028,13 @@ void* fake_radio_alloc(uint64_t size)
+     return nullptr;
+ }
+ 
+-void* fake_radio_ctor(void* station, const void* descriptor)
++void* VISE_GAME_ABI fake_radio_ctor(void* station, const void* descriptor)
+ {
+     std::memcpy(static_cast<uint8_t*>(station) + 0x360u, &descriptor, sizeof(descriptor));
+     return station;
+ }
+ 
+-void fake_radio_init(void*)
++void VISE_GAME_ABI fake_radio_init(void*)
+ {
+ }
+ 
+@@ -6063,7 +6063,7 @@ void reset_registry()
+     std::memcpy(g_registry.manager.data() + 0x964u, &unlocked, sizeof(unlocked));
+ }
+ 
+-void fake_radio_parser(void*, void* storage_field)
++void VISE_GAME_ABI fake_radio_parser(void*, void* storage_field)
+ {
+     auto* const object = reinterpret_cast<uint8_t*>(
+         reinterpret_cast<uintptr_t>(storage_field) - 8u);
+@@ -6189,7 +6189,7 @@ void fake_radio_parser_null_storage(void*, void* storage_field)
+     std::memcpy(object + 0x12u, &count, sizeof(count));
+ }
+ 
+-void* fake_allocate_fail(uint64_t)
++void* VISE_GAME_ABI fake_allocate_fail(uint64_t)
+ {
+     return nullptr;
+ }
+@@ -6433,7 +6433,7 @@ bool test_text_hook_fixed_double_buffer_and_no_slot_leaks()
+     void* const entry = game_ui_text_lookup_entry(kSettingsHash);
+     CHECK(entry != nullptr);
+     auto* const* const vtable = *static_cast<void* const* const*>(entry);
+-    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
++    const auto get_text = reinterpret_cast<bool (VISE_GAME_ABI *)(void*, int, void*)>(vtable[1]);
+     char rec1[0x30]{};
+     CHECK(get_text(entry, 0, rec1));
+     const char* ptr1 = *reinterpret_cast<const char**>(rec1 + 0x18u);
+@@ -6655,7 +6655,7 @@ bool test_phone_lifecycle_and_overlay_interop()
+         reinterpret_cast<void*>(&fake_phone_original));
+     game_ui_set_phone_ready(runtime, true);
+     game_ui_set_phone_events_ready(runtime, true);
+-    const auto peek = +[](uint32_t, void*) -> uint8_t { return 1u; };
++    const auto peek = +[](uint32_t, void*) VISE_GAME_ABI -> uint8_t { return 1u; };
+     game_ui_phone_event_original().store(reinterpret_cast<void*>(peek));
+ 
+     const auto* api = make_game_ui_api(runtime);
+@@ -7267,7 +7267,7 @@ struct MapTitle {
+ std::vector<uint32_t> g_set_asked;
+ 
+ // A style set holding the styles listed in a vector.
+-uint8_t fake_set_lookup(const void* set, uint32_t hash)
++uint8_t VISE_GAME_ABI fake_set_lookup(const void* set, uint32_t hash)
+ {
+     g_set_asked.push_back(hash);
+     const auto& held = *static_cast<const std::vector<uint32_t>*>(set);
+@@ -7642,7 +7642,7 @@ bool test_map_style_fault()
+     return true;
+ }
+ 
+-uint8_t faulting_set_lookup(const void* set, uint32_t hash)
++uint8_t VISE_GAME_ABI faulting_set_lookup(const void* set, uint32_t hash)
+ {
+     if (hash == map_safehouse) {
+ #if defined(_WIN32) && defined(_MSC_VER)
+@@ -7773,7 +7773,7 @@ struct MapSpriteTitle {
+ 
+ const MapSpriteTitle* g_sprite_lookup_title = nullptr;
+ 
+-const void* VISE_CALL fake_sprite_lookup(uint32_t key)
++const void* VISE_CALL VISE_GAME_ABI fake_sprite_lookup(uint32_t key)
+ {
+     const auto& entries = g_sprite_lookup_title->entries;
+     for (std::size_t offset = 0u; offset < entries.size(); offset += 16u) {
+@@ -7799,7 +7799,7 @@ struct FakeSpriteLookup {
+     }
+ };
+ 
+-uint64_t VISE_CALL fake_sprite_setter(void* icon, uint32_t key, uint64_t a3, uint64_t a4)
++uint64_t VISE_CALL VISE_GAME_ABI fake_sprite_setter(void* icon, uint32_t key, uint64_t a3, uint64_t a4)
+ {
+     auto* const bytes = static_cast<uint8_t*>(icon);
+     const void* const rec = game_ui_map_sprite_lookup_from(key, 0u);
+@@ -7815,7 +7815,7 @@ struct MidSetterSwap {
+ };
+ MidSetterSwap g_mid_swap{};
+ 
+-uint64_t VISE_CALL fake_sprite_setter_with_swap(void* icon, uint32_t key, uint64_t a3, uint64_t a4)
++uint64_t VISE_CALL VISE_GAME_ABI fake_sprite_setter_with_swap(void* icon, uint32_t key, uint64_t a3, uint64_t a4)
+ {
+     auto* const bytes = static_cast<uint8_t*>(icon);
+     const void* const rec = game_ui_map_sprite_lookup_from(key, 0u);
+@@ -9275,7 +9275,7 @@ bool test_map_row_heap_ops()
+ }
+ 
+ static uint32_t g_fake_cat_setter_arg = 0u;
+-static void fake_cat_setter(void* blip, uint32_t hash)
++static void VISE_GAME_ABI fake_cat_setter(void* blip, uint32_t hash)
+ {
+     g_fake_cat_setter_arg = hash;
+     if (blip && hash == 0xA7BCE98Fu) {
+@@ -9284,7 +9284,7 @@ static void fake_cat_setter(void* blip, uint32_t hash)
+ }
+ 
+ static uint32_t g_fake_cat_test_arg = 0u;
+-static uint8_t fake_cat_test(const void*, uint32_t hash)
++static uint8_t VISE_GAME_ABI fake_cat_test(const void*, uint32_t hash)
+ {
+     g_fake_cat_test_arg = hash;
+     return hash == 0xA7BCE98Fu ? 1u : 0u;
+@@ -9292,17 +9292,17 @@ static uint8_t fake_cat_test(const void*, uint32_t hash)
+ 
+ static uint32_t g_fake_first_filter_calls = 0u;
+ static uint32_t g_fake_second_filter_calls = 0u;
+-static void fake_first_filter() { ++g_fake_first_filter_calls; }
+-static void fake_second_filter() { ++g_fake_second_filter_calls; }
+-static void fake_ctx_lock(void*) {}
+-static void fake_colour_resolve(const void*, uint32_t* out) { *out = 0xFF1E1E1Eu; }
+-static uint8_t fake_row_search_fallback(const void*, uint16_t, uint32_t, uint32_t, const void**)
++static void VISE_GAME_ABI fake_first_filter() { ++g_fake_first_filter_calls; }
++static void VISE_GAME_ABI fake_second_filter() { ++g_fake_second_filter_calls; }
++static void VISE_GAME_ABI fake_ctx_lock(void*) {}
++static void VISE_GAME_ABI fake_colour_resolve(const void*, uint32_t* out) { *out = 0xFF1E1E1Eu; }
++static uint8_t VISE_GAME_ABI fake_row_search_fallback(const void*, uint16_t, uint32_t, uint32_t, const void**)
+ {
+     return 0u;
+ }
+-static const void* fake_record_search_fallback(const void*, uint16_t, uint32_t) { return nullptr; }
++static const void* VISE_GAME_ABI fake_record_search_fallback(const void*, uint16_t, uint32_t) { return nullptr; }
+ static uint32_t g_fake_push_fallback = 0u;
+-static void fake_push_fallback(const uint32_t* key) { g_fake_push_fallback = key ? *key : 0u; }
++static void VISE_GAME_ABI fake_push_fallback(const uint32_t* key) { g_fake_push_fallback = key ? *key : 0u; }
+ 
+ bool test_map_row_registry_and_styles()
+ {
+@@ -9512,7 +9512,7 @@ bool test_map_row_registry_and_styles()
+     CHECK(api->map_row_remove(api->ctx, top2_id) == VISE_OK);
+     CHECK(api->map_row_remove(api->ctx, top_id) == VISE_OK);
+     CHECK(!game_ui_release_on_game_thread(runtime, std::chrono::milliseconds(0)));
+-    runtime.game.slot_holders = [](void*, uint32_t) -> uint32_t { return 2u; };
++    runtime.game.slot_holders = [](void*, uint32_t) VISE_GAME_ABI -> uint32_t { return 2u; };
+     game_ui_game_thread_tick(runtime);
+     CHECK(runtime.texture_set_release_done.load() != runtime.texture_set_release_asked.load());
+     game_ui_map_row_colour(img_elem, &col);
+diff --git a/hosts/test-host/plugin_hook_tests.cpp b/hosts/test-host/plugin_hook_tests.cpp
+index 2c4f57a..6e714f1 100644
+--- a/hosts/test-host/plugin_hook_tests.cpp
++++ b/hosts/test-host/plugin_hook_tests.cpp
+@@ -4,6 +4,7 @@
+ #include "hook_test_page.hpp"
+ 
+ #include <array>
++#include <csignal>
+ #include <cstddef>
+ #include <cstdint>
+ #include <cstring>
+@@ -22,7 +23,7 @@ vise_status_t VISE_CALL init_first(const vise_host_api_v1* host, vise_plugin_inf
+     return vise::fill_info(info, "first", "1", "test");
+ }
+ 
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+ const vise_host_api_v1* second_api;
+ 
+@@ -32,26 +33,32 @@ vise_status_t VISE_CALL init_second(const vise_host_api_v1* host, vise_plugin_in
+     return vise::fill_info(info, "second", "1", "test");
+ }
+ 
+-using HookSumFn = int64_t(int64_t, int64_t, int64_t);
++using HookSumFn = int64_t VISE_TEST_ABI(int64_t, int64_t, int64_t);
+ 
+ HookSumFn* g_hook_original = nullptr;
+ HookSumFn* g_hook_original_second = nullptr;
+ int g_hook_calls = 0;
+ 
+-int64_t hook_detour(int64_t a, int64_t b, int64_t c)
++VISE_TEST_ABI int64_t hook_detour(int64_t a, int64_t b, int64_t c)
+ {
+     ++g_hook_calls;
+     return g_hook_original(a, b, c) + 100;
+ }
+ 
+-int64_t hook_detour_second(int64_t a, int64_t b, int64_t c)
++VISE_TEST_ABI int64_t hook_detour_second(int64_t a, int64_t b, int64_t c)
+ {
+     return g_hook_original_second(a, b, c) + 1000;
+ }
+ 
++// A tick that faults: on Windows a C++ throw is a structured exception the core's guard catches;
++// on Linux the guard catches signals, so the tick faults the way a crash does there.
+ void VISE_CALL throwing_tick(void*, double)
+ {
++#if VISE_TEST_WIN64
+     throw 66;
++#else
++    std::raise(SIGSEGV);
++#endif
+ }
+ 
+ // A stand-in for the game image: one page of small functions.
+@@ -82,7 +89,7 @@ struct HookTestImage {
+         const uint8_t thunk[] = {0xE9, 0x7B, 0xFF, 0xFF, 0xFF}; // jmp sum
+         std::memcpy(page.bytes + thunk_rva, thunk, sizeof(thunk));
+         std::memcpy(pristine.data(), page.bytes, pristine.size());
+-        CHECK(page.protect(0u, hook_test::CodePage::size, PAGE_EXECUTE_READ));
++        CHECK(page.protect(0u, hook_test::CodePage::size, hook_test::PAGE_EXECUTE_READ));
+         return true;
+     }
+ 
+@@ -429,7 +436,7 @@ bool hooks_on_windows()
+     return true;
+ }
+ 
+-#endif // VISE_TEST_WIN64
++#endif // VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+ bool abi_16_hooks()
+ {
+@@ -458,8 +465,8 @@ bool abi_16_hooks()
+         CHECK(api.unregister_hook({}) == VISE_ERR_NOT_FOUND);
+         CHECK(core.hook_count() == 0u && !plugin.used_hooks());
+ 
+-#if !VISE_TEST_WIN64
+-        // Function hooks exist on Windows x64 only.
++#if !VISE_TEST_WIN64 && !VISE_TEST_LINUX64
++        // Function hooks exist on Windows and Linux x64 only.
+         core.set_target_image(0x140000000u, 0x1000u, 0x1234u, "test");
+         CHECK(!core.hooks_enabled() && !api.has_hooks());
+         CHECK(api.register_hook(&desc, &h) == VISE_ERR_NOT_SUPPORTED);
+@@ -482,7 +489,7 @@ bool abi_16_hooks()
+         plugin.stop();
+     }
+ 
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+     return hooks_on_windows();
+ #else
+     return true;
+@@ -495,7 +502,7 @@ int main()
+ {
+     if (!abi_16_hooks())
+         return 1;
+-#if !VISE_TEST_WIN64
++#if !VISE_TEST_WIN64 && !VISE_TEST_LINUX64
+     std::puts("Windows x64 plugin hook execution tests skipped");
+ #endif
+     std::puts("VISE plugin hook tests passed");
+diff --git a/plugins/luau/tests/luau_ecosystem_tests.cpp b/plugins/luau/tests/luau_ecosystem_tests.cpp
+index c6547c1..7d838b7 100644
+--- a/plugins/luau/tests/luau_ecosystem_tests.cpp
++++ b/plugins/luau/tests/luau_ecosystem_tests.cpp
+@@ -9733,7 +9733,7 @@ std::string map_label_words(uint32_t hash)
+         return {};
+     auto* const* const vtable = *static_cast<void* const* const*>(entry);
+     char record[0x30]{};
+-    const auto get_text = reinterpret_cast<bool (*)(void*, int, void*)>(vtable[1]);
++    const auto get_text = reinterpret_cast<bool (VISE_GAME_ABI *)(void*, int, void*)>(vtable[1]);
+     if (!get_text(entry, 0, record))
+         return {};
+     const char* text = *reinterpret_cast<const char**>(record + 0x18u);
+@@ -9830,7 +9830,7 @@ bool map_labels_thread() noexcept
+     return true;
+ }
+ 
+-bool map_labels_title_has(uint32_t)
++bool VISE_GAME_ABI map_labels_title_has(uint32_t)
+ {
+     return false;
+ }
+@@ -10166,7 +10166,7 @@ bool game_ui_labels_tests()
+ // table, against a fake title style table: the fields a style is made from,
+ // the refusals, and a hot reload whose new version adds its style before the
+ // old version's close_all removes it.
+-uint8_t map_test_set_lookup(const void*, uint32_t)
++uint8_t VISE_GAME_ABI map_test_set_lookup(const void*, uint32_t)
+ {
+     return 0u;
+ }
+@@ -10516,23 +10516,23 @@ bool game_ui_map_tests()
+         const uint64_t store_vtable = sruntime.image_base + 0x61CF7C0ull;
+         std::memcpy(g_txd.store.data(), &store_vtable, sizeof(store_vtable));
+         sruntime.game.native_lock = g_txd.store.data();
+-        sruntime.game.lock = [](void*) {};
+-        sruntime.game.unlock = [](void*) {};
++        sruntime.game.lock = [](void*) VISE_GAME_ABI {};
++        sruntime.game.unlock = [](void*) VISE_GAME_ABI {};
+         sruntime.game.picture_store = g_txd.store.data();
+-        sruntime.game.key_exists = [](void*, uint64_t) { return false; };
++        sruntime.game.key_exists = [](void*, uint64_t) VISE_GAME_ABI { return false; };
+         sruntime.game.create_texture = [](uint64_t, const void*, uint32_t, uint32_t, const void*,
+-                                          uint32_t, uint8_t, void*, uint64_t, void*) -> void* {
++                                          uint32_t, uint8_t, void*, uint64_t, void*) VISE_GAME_ABI -> void* {
+             return g_txd.tex_slot.data();
+         };
+-        sruntime.game.allocate = [](uint64_t) -> void* {
++        sruntime.game.allocate = [](uint64_t) VISE_GAME_ABI -> void* {
+             return g_txd.dict_pool[(g_txd.dict_index++) % 16].data();
+         };
+-        sruntime.game.make_dictionary = [](void* d) -> void* { return d; };
+-        sruntime.game.add_texture = [](void*, uint32_t, void*) { return true; };
+-        sruntime.game.register_dictionary = [](void*, uint32_t* out_slot, uint64_t, void*) {
++        sruntime.game.make_dictionary = [](void* d) VISE_GAME_ABI -> void* { return d; };
++        sruntime.game.add_texture = [](void*, uint32_t, void*) VISE_GAME_ABI { return true; };
++        sruntime.game.register_dictionary = [](void*, uint32_t* out_slot, uint64_t, void*) VISE_GAME_ABI {
+             *out_slot = 1u;
+         };
+-        sruntime.game.release_texture = [](void*) {};
++        sruntime.game.release_texture = [](void*) VISE_GAME_ABI {};
+         sruntime.game.map_style_table = reinterpret_cast<const uint8_t* const*>(globals.data());
+         sruntime.game.map_sprite_vtable = &sprite_vtable;
+         sruntime.game.map_colour_vtable = &colour_vtable;
+@@ -11596,12 +11596,12 @@ bool phone_home_apps_tests()
+         vise::core::GameUiRuntime runtime{};
+         runtime.thread_ready = +[]() noexcept -> bool { return true; };
+         runtime.game.phone_lock_object = &s_grid.lock_obj;
+-        runtime.game.phone_lock = +[](void*) {};
+-        runtime.game.phone_unlock = +[](void*) {};
+-        runtime.game.phone_notify_field = +[](void*) {};
+-        runtime.game.phone_notify_appended = +[](void*) {};
+-        runtime.game.phone_notify_removed = +[](void*, uint32_t) {};
+-        runtime.game.phone_new = +[](void** out, void* klass) {
++        runtime.game.phone_lock = +[](void*) VISE_GAME_ABI {};
++        runtime.game.phone_unlock = +[](void*) VISE_GAME_ABI {};
++        runtime.game.phone_notify_field = +[](void*) VISE_GAME_ABI {};
++        runtime.game.phone_notify_appended = +[](void*) VISE_GAME_ABI {};
++        runtime.game.phone_notify_removed = +[](void*, uint32_t) VISE_GAME_ABI {};
++        runtime.game.phone_new = +[](void** out, void* klass) VISE_GAME_ABI {
+             if (!out || s_grid.pool_used >= 64u) {
+                 if (out)
+                     *out = nullptr;
+@@ -11613,14 +11613,14 @@ bool phone_home_apps_tests()
+             *reinterpret_cast<void**>(slot) = klass;
+             *out = slot;
+         };
+-        runtime.game.phone_array_store = +[](void* arr, uint32_t index, void* value) {
++        runtime.game.phone_array_store = +[](void* arr, uint32_t index, void* value) VISE_GAME_ABI {
+             if (!arr || index >= 64u)
+                 return;
+             *reinterpret_cast<void**>(static_cast<uint8_t*>(arr) + 0x28u + index * 8u) = value;
+         };
+         runtime.phone_symbols_ok = true;
+         runtime.phone_event_symbols_ok = true;
+-        const auto noop_orig = +[](void*) {};
++        const auto noop_orig = +[](void*) VISE_GAME_ABI {};
+         vise::core::game_ui_phone_hook_install(
+             reinterpret_cast<void*>(noop_orig),
+             reinterpret_cast<void*>(noop_orig),
+@@ -11629,7 +11629,7 @@ bool phone_home_apps_tests()
+             reinterpret_cast<void*>(noop_orig));
+         vise::core::game_ui_set_phone_ready(runtime, true);
+         vise::core::game_ui_set_phone_events_ready(runtime, true);
+-        const auto peek_orig = +[](uint32_t, void*) -> uint8_t { return 1u; };
++        const auto peek_orig = +[](uint32_t, void*) VISE_GAME_ABI -> uint8_t { return 1u; };
+         vise::core::game_ui_phone_event_original().store(reinterpret_cast<void*>(peek_orig));
+         const auto* api = vise::core::make_game_ui_api(runtime);
+         CHECK(api && api->available == 1u);

@@ -1,0 +1,18 @@
+name	id	args	ret	convert	params	doc
+default_ammo	70ceed7d1368efe5	i	i	-	weapon	Hash of the default ammo type of a weapon
+group	ae6600da1235eb35	i	i	-	weapon	Hash of the group of a weapon
+is_binoculars	895ead2037acdcf1	i	b	-	weapon	True when the weapon is the binoculars
+is_camera	23e46ac6f4b2895f	i	b	-	weapon	True when the weapon is the photo camera
+is_firearm	114246a28fa41d68	i	b	-	weapon	True when the weapon is a firearm
+is_fishing_rod	1bbef7cf5a536b85	i	b	-	weapon	True when the weapon is a fishing rod
+is_knife	936ee6a686d1c108	i	b	-	weapon	True when the weapon is a knife
+is_melee	2bdfbf256a6c7c23	i	b	-	weapon	True when the weapon is in the melee group
+is_pistol	ce1125492239b0a1	i	b	-	weapon	True when the weapon is in the pistol group
+is_revolver	a57dcd443ded0e2f	i	b	-	weapon	True when the weapon is in the revolver group
+is_rifle	81403bdff57dce84	i	b	-	weapon	True when the weapon is in the rifle group
+is_shotgun	b1316a2a38ac79e8	i	b	-	weapon	True when the weapon is in the shotgun group
+is_sniper	7bfb8d1a95299ab7	i	b	-	weapon	True when the weapon is in the sniper group
+is_submachine_gun	a3a19f618e10f58d	i	b	-	weapon	True when the weapon is in the submachine gun group
+is_throwable	ed257deecf183e94	i	b	-	weapon	True when the weapon is thrown, for example a grenade
+is_tool	b83c8c83636098c5	i	b	-	weapon	True when the weapon is a tool, for example the binoculars or the photo camera
+is_valid	a30ccb4c6c838ee9	i	b	-	weapon	True when the hash is a known weapon

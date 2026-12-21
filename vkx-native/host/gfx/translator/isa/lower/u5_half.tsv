@@ -1,0 +1,49 @@
+# Family U5: 16-bit half-float arithmetic and packs (shares frozen float helpers in emit_state.h / src/emit/float.cpp).
+# name	exactness
+# Decisions:
+# - Section 6 float rules: NaN payloads are not reproduced (any f16/f32 NaN matches any oracle NaN), and f32 denormals
+#   are flushed through the frozen helper `flushf`. Default MODE keeps f16 denormals on input and output; f16 arithmetic
+#   widens through `f16_to_f32` (exact) and rounds back through `f32_to_f16_rne` (exact, f16 denormals kept).
+# - v_fma_mix_f32 uses GLSL Fma (matches U3 v_fma_f32); v_fma_mixlo_f16, v_fma_mixhi_f16, v_fma_f16, v_fmac_f16, and
+#   v_pk_fma_f16 use Veltkamp-Dekker TwoProd (for f32 inputs) + Knuth TwoSum round-to-odd in f32 so f16 rounding is
+#   single-rounded with zero double-rounding error on halfway ties on all three devices including RADV.
+# - Plain 16-bit scalar results preserve the untouched half of vdst (`op_sel[3]` picks the written half); SDWA
+#   `dst_sel:DWORD` zeroes bits 31:16 and `dst_sel:WORD_1 dst_unused:UNUSED_PRESERVE` preserves bits 15:0 (measured on
+#   the Radeon hardware oracle).
+# - v_rcp_f16, v_rsq_f16, v_sqrt_f16 compute in f32 (24-bit significand) and round to f16 (11-bit significand);
+#   exhaustive 65,536-pattern sweep against the Radeon hardware oracle gives 0 ULP (exact on all non-NaN inputs and
+#   preserved high half) on llvmpipe, RADV, and RTX 5080.
+# - DPP forms (2 forms on v_add_f16) are refused (owned by S3/S4).
+v_fma_mix_f32	exact
+v_fma_mixlo_f16	exact
+v_pack_b32_f16	exact
+v_fma_mixhi_f16	exact
+v_cmp_lt_f16	exact
+v_cmp_gt_f16	exact
+v_cmpx_lt_f16	exact
+v_cmp_neq_f16	exact
+v_cmpx_ge_f16	exact
+v_cmpx_gt_f16	exact
+v_cmpx_eq_f16	exact
+v_cmp_eq_f16	exact
+v_cmp_nlt_f16	exact
+v_cmp_le_f16	exact
+v_fmac_f16	exact
+v_mul_f16	exact
+v_fma_f16	exact
+v_add_f16	exact
+v_sub_f16	exact
+v_med3_f16	exact
+v_max_f16	exact
+v_min_f16	exact
+v_min3_f16	exact
+v_max3_f16	exact
+v_trunc_f16	exact
+v_pk_mul_f16	exact
+v_pk_add_f16	exact
+v_pk_fma_f16	exact
+v_pk_max_f16	exact
+v_pk_min_f16	exact
+v_rsq_f16	exact
+v_rcp_f16	exact
+v_sqrt_f16	exact

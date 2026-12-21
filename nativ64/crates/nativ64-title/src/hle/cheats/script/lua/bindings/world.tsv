@@ -1,0 +1,9 @@
+name	id	args	ret	convert	params	doc
+is_night	b7f7404e9ebee732	-	b	-	-	True at night by the game clock
+is_weather_frozen	538f38ad956f1774	-	b	-	-	True when the weather type is marked as frozen; set_weather_frozen sets it
+language	397ca033246e825a	-	i	-	-	Hash of the language code of the game
+non_player_weapon_damage	5eb85dca9490f214	-	f	-	-	Weapon damage factor of non-player peds; 1 is normal
+rain	3ecfddb46ce4a0b3	-	f	-	-	Rain level: 0 in clear weather, above 0 while it rains
+season	a8dea12430b4dbda	-	i	-	-	Hash of the season name
+set_non_player_weapon_damage	78eda3613bacc1c1	f	-	-	factor	Set the weapon damage factor of non-player peds; non_player_weapon_damage returns it
+set_weather_frozen	247eeb5028b53208	b	-	-	on	Mark the weather type as frozen (true) or not (false); is_weather_frozen returns it

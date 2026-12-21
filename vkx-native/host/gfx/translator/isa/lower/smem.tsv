@@ -1,0 +1,15 @@
+# Serial class: scalar memory loads (design 5.2, 5.12).
+# name	exactness
+# Decisions:
+# - Constant-offset loads through tables 0-2 or the sampler heap read uniform blocks (5.12) when Input::table_blocks is set.
+# - Scalar buffer loads bound by NUM_RECORDS * stride (stride != 0) or NUM_RECORDS bytes (measured on Radeon, 384/384).
+s_load_dwordx4	exact
+s_load_dwordx8	exact
+s_buffer_load_dword	exact
+s_buffer_load_dwordx4	exact
+s_load_dword	exact
+s_load_dwordx2	exact
+s_load_dwordx16	exact
+s_buffer_load_dwordx2	exact
+s_buffer_load_dwordx8	exact
+s_buffer_load_dwordx16	exact

@@ -1,0 +1,35 @@
+name	id	args	ret	convert	params	doc
+add_tag	cb597bc119fc3bce	e+i	-	-	entity,tag	Add the tag (a hash) to the entity; has_tag is true for it afterwards
+alpha	b050d415e44afe9d	e+	i	-	entity	Alpha of the entity; reset_alpha sets it back to 255
+angular_velocity	9749c5ea51f1fb46	e+	v+	degrees	entity	Angular velocity of the entity in degrees per second; z is the turn rate about the up axis
+attached_to	75a99b7ea928ec77	e+	e+	-	entity	Entity that the entity is attached to, or nil; a seated ped is attached to its vehicle
+bone_position	cb97e35a7d305af1	e+i	v+	-	entity,index	World position of a bone of the entity; index comes from ped.bone_index
+exists	d1f0e9882bd42914	e+	b	-	entity	True while the entity exists; false after its deletion
+has_tag	2e3c18bc20c353db	e+i	b	-	entity,tag	True when the entity has the tag (a hash); add_tag and remove_tag change it
+health	158c3f087dc97878	e+	i	-	entity	Health of the entity; equal to maximum_health when undamaged, lower after damage
+is_collision_disabled	f0ba562555d0522c	e+	b	-	entity	True when the collision of the entity is off
+is_damageable	0d0ffa028a20618c	e+	b	-	entity	True when the entity can take damage
+is_frozen	a848bff0f7c2b682	e+	b	-	entity	True when the position of the entity is frozen
+is_object	5c8a0210f5d85ab9	e+	b	-	entity	True when the entity is an object; false on peds and vehicles
+is_on_screen	272487e09ec3ea2a	e+	b	-	entity	True when the entity is in the view of the rendering camera
+is_ped	d225b15a307e896e	e+	b	-	entity	True when the entity is a ped
+is_touching	b3c37bdc65dcfb59	e+e+	b	-	entity,other	True when the entity touches the other entity
+is_upside_down	be5526b5ef621c25	e+	b	-	entity	True when the entity is upside down
+is_vehicle	a03313b33c26950b	e+	b	-	entity	True when the entity is a vehicle
+lod_distance	d56b797c20dbf2f3	e+	i	-	entity	Level-of-detail distance of the entity; set_lod_distance sets it
+mass	a558e927b96dd88c	e+	f	-	entity	Mass of the entity; one value per model
+maximum_health	92e8f3c3ea28a89f	e+	i	-	entity	Maximum health of the entity; set_maximum_health sets it on a ped
+remove_tag	ecd17734bc92760c	e+i	-	-	entity,tag	Remove the tag (a hash) from the entity; has_tag is false for it afterwards
+reset_alpha	b88626548bb4610b	e+	-	-	entity	Set the alpha of the entity back to 255
+right_direction	7704efeb6ca5cf55	e+	v+	-	entity	Unit vector to the right side of the entity, level (z is 0)
+set_damageable	46f179e0f2f92add	e+b	-	-	entity,on	Allow (true) or stop (false) damage to the entity; is_damageable returns it
+set_frozen	294e68ab82610485	e+b	-	-	entity,on	Freeze (true) or release (false) the position of the entity; is_frozen returns it
+set_gravity	5ef7c058f31248d7	e+b	-	-	entity,on	Turn gravity for the entity on (true) or off (false); with false a vehicle does not fall
+set_lod_distance	58378840a04bf80f	e+i	-	-	entity,distance	Set the level-of-detail distance of the entity; lod_distance returns it
+set_maximum_health	7a68274ae9918309	e+i	-	-	entity,health	Set the maximum health of a ped; maximum_health returns it; no effect on a vehicle
+set_velocity	91692e90e3664484	e+v+	-	-	entity,velocity	Set the velocity of the entity as a world vector in m/s
+speed	5acc207e04945aef	e+	f	-	entity	Speed of the entity in m/s
+to_local	d3651963b68394e5	e+v+	v+	-	entity,position	Offset of a world position from the entity: x right, y front, z up (inverse of to_world)
+to_world	4f1ed7b7e7660cd7	e+v+	v+	-	entity,offset	World position of an offset from the entity in metres: x right, y front, z up
+type	5b994b1f68096953	e+	i	-	entity	Type of the entity: 1 ped, 2 vehicle, another value for an object
+uprightness	ae9f3c41a9c67419	e+	f	-	entity	Z part of the up vector of the entity: 1 upright, negative upside down

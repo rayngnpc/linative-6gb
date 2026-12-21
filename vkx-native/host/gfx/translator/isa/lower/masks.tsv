@@ -1,0 +1,22 @@
+# Serial class: lane-mask operations (S1; design section 3).
+# name	exactness
+# Decisions:
+# - In the independent form, a lane mask holds this lane's bit replicated (0 or all ones) in each mask register.
+# - 64-bit bitwise mask operations (and, or, xor, andn2, not, cselect) operate on per-lane booleans in wave64;
+#   64-bit equality compares (s_cmp_eq_u64, s_cmp_lg_u64) compare 64-bit scalar data (non-mask).
+s_mov_b64	exact
+s_and_b64	exact
+s_or_b64	exact
+s_xor_b64	exact
+s_andn2_b64	exact
+s_not_b64	exact
+s_cselect_b64	exact
+s_bfm_b64	exact
+s_and_saveexec_b32	exact
+s_and_saveexec_b64	exact
+s_or_saveexec_b32	exact
+s_or_saveexec_b64	exact
+s_andn2_wrexec_b32	exact
+s_andn2_wrexec_b64	exact
+s_cmp_eq_u64	exact
+s_cmp_lg_u64	exact

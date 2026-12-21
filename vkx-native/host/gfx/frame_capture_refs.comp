@@ -1,0 +1,158 @@
+// A diagnostic for a GPU-record array whose first DWORD selects a buffer in the resource heap.
+// The first dispatch plans the packing. The second copies the selected payloads in parallel.
+// The lookup table contains only live, retained spans. A corrupt selector is reported in the dump.
+#version 460
+#extension GL_EXT_buffer_reference : require
+#extension GL_EXT_shader_explicit_arithmetic_types_int64 : require
+#extension GL_EXT_scalar_block_layout : require
+layout(local_size_x = 64) in;
+layout(buffer_reference, scalar, buffer_reference_align = 4) readonly buffer Words { uint w[]; };
+layout(buffer_reference, scalar, buffer_reference_align = 4) buffer Output { uint w[]; };
+struct Span { uint64_t address; uint64_t bytes; };
+layout(buffer_reference, scalar, buffer_reference_align = 8) readonly buffer Spans { Span r[]; };
+layout(push_constant, scalar) uniform Config {
+    Words heap, args;
+    Spans spans;
+    Output result;
+    uint descriptorCount, spanCount, directX, argCount, argStride, recordStride, mask, capacity, copyPayload, tableSlot, batchSlot;
+} pc;
+
+Span backing(uint64_t address) {
+    uint a = 0, b = pc.spanCount;
+    while (a < b) {
+        uint mid = a + (b-a)/2;
+        if (pc.spans.r[mid].address <= address) a = mid+1;
+        else b = mid;
+    }
+    if (a != 0) {
+        Span r = pc.spans.r[a-1];
+        if (address - r.address < r.bytes)
+            return r;
+    }
+    return Span(0ul, 0ul);
+}
+
+bool readable(uint64_t address, uint64_t bytes) {
+    Span r = backing(address);
+    return r.bytes != 0 && bytes <= r.bytes - (address-r.address);
+}
+
+// Decode the guest buffer SRD. Each caller checks the live extent at the offset it reads.
+uint descriptor(uint slot, out uint64_t address, out uint64_t bytes, out uint control) {
+    address = 0; bytes = 0; control = 0;
+    if (slot >= pc.descriptorCount)
+        return 2;
+    uint d = slot*8;
+    uint hi = pc.heap.w[d+1];
+    address = (uint64_t(hi & 0xffff) << 32) | pc.heap.w[d];
+    address = (address ^ (1ul << 47)) - (1ul << 47);
+    bytes = uint64_t(pc.heap.w[d+2]) * max((hi >> 16) & 0x3fff, 1u);
+    control = pc.heap.w[d+3];
+    uint texture = pc.heap.w[d+4] | pc.heap.w[d+5] | pc.heap.w[d+6] | pc.heap.w[d+7];
+    if (address == 0 || (address & 3ul) != 0 || bytes == 0 || (bytes & 3ul) != 0 ||
+        control == 0 || (control >> 30) != 0 || texture != 0)
+        return 2;
+    return 0;
+}
+
+void main() {
+    uint id = gl_GlobalInvocationID.x;
+    if (pc.copyPayload != 0) {
+        for (uint i = 0; i < pc.result.w[2]+2; ++i) {
+            uint row = 4 + 10*i;
+            if (pc.result.w[row+1] != 0 && pc.result.w[row+1] != 5)
+                continue;
+            uint64_t address = uint64_t(pc.result.w[row+3]) << 32 | pc.result.w[row+2];
+            address += pc.result.w[row+8];
+            uint words = pc.result.w[row+9] / 4;
+            uint at = pc.result.w[row+6];
+            for (uint k = id; k < words; k += gl_NumWorkGroups.x * gl_WorkGroupSize.x)
+                pc.result.w[at+k] = Words(address).w[k];
+        }
+        return;
+    }
+    if (id != 0)
+        return;
+    uint groups = pc.directX;
+    for (uint i = 0; i < pc.argCount; ++i) {
+        uint at = i * pc.argStride;
+        if (pc.args.w[at+1] != 0 && pc.args.w[at+2] != 0)
+            groups = max(groups, pc.args.w[at]);
+    }
+    uint64_t starts, startsBytes, batch, batchBytes;
+    uint unused;
+    uint start = 0;
+    uint startsStatus = descriptor(pc.tableSlot, starts, startsBytes, unused);
+    uint batchStatus = descriptor(pc.batchSlot, batch, batchBytes, unused);
+    if (startsStatus == 0 && readable(starts, 4))
+        start = Words(starts).w[0];
+    else
+        startsStatus = 3;
+    uint count = 0;
+    if (startsStatus == 0 && batchStatus == 0 && (start & 3) == 0 && start <= batchBytes)
+        count = uint(min(uint64_t(min(groups, 2048u)), (batchBytes - start) / pc.recordStride));
+    // A nominal raw pool can be larger than the VkBuffer that supplies the current batch.
+    if (!readable(batch + start, uint64_t(count) * pc.recordStride))
+        count = 0;
+    // Header: total words, group X, captured records, batch byte offset. First rows name the offset
+    // buffer and the batch. Then one row per workgroup: index, status, address lo/hi, byte length
+    // lo/hi, payload word offset or duplicate row, raw SRD word 3, first byte and copied length.
+    uint payload = 4 + 10*(count+2);
+    for (uint i = 0; i < count+2; ++i) {
+        uint slot = pc.tableSlot;
+        if (i == 1)
+            slot = pc.batchSlot;
+        if (i >= 2)
+            slot = Words(batch).w[start/4 + (i-2)*(pc.recordStride/4)] & pc.mask;
+        uint64_t address, bytes;
+        uint w3, at = 0, first = 0, copied = 0;
+        uint status = descriptor(slot, address, bytes, w3);
+        if (status == 0) {
+            for (uint j = 0; j < i; ++j)
+                if (pc.result.w[4+10*j] == slot) {
+                    at = j;
+                    status = 1;
+                    break;
+                }
+            if (status == 0) {
+                uint64_t offset = i == 1 ? start : 0;
+                Span r = backing(address + offset);
+                if (r.bytes == 0 || offset >= bytes) {
+                    status = 3;
+                } else {
+                    uint64_t lo = max(r.address, address);
+                    uint64_t hi = min(r.address + r.bytes, address + bytes) & ~3ul;
+                    if ((hi-lo)/4 > pc.capacity - payload && i == 1) {
+                        lo = address + start;
+                        hi = lo + uint64_t(count)*pc.recordStride;
+                    }
+                    if ((hi-lo)/4 > pc.capacity - payload || lo-address > 0xfffffffful) {
+                        status = 4;
+                    } else {
+                        first = uint(lo-address);
+                        copied = uint(hi-lo);
+                        at = payload;
+                        payload += copied/4;
+                        if (first != 0 || copied != bytes)
+                            status = 5;
+                    }
+                }
+            }
+        }
+        uint row = 4+10*i;
+        pc.result.w[row] = slot;
+        pc.result.w[row+1] = status;
+        pc.result.w[row+2] = uint(address);
+        pc.result.w[row+3] = uint(address >> 32);
+        pc.result.w[row+4] = uint(bytes);
+        pc.result.w[row+5] = uint(bytes >> 32);
+        pc.result.w[row+6] = at;
+        pc.result.w[row+7] = w3;
+        pc.result.w[row+8] = first;
+        pc.result.w[row+9] = copied;
+    }
+    pc.result.w[0] = payload;
+    pc.result.w[1] = groups;
+    pc.result.w[2] = count;
+    pc.result.w[3] = start;
+}

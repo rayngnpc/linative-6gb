@@ -1,0 +1,5 @@
+[workspace]
+resolver = "2"
+members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-loader", "crates/nativ64-script", "crates/nativ64-title", "crates/nativ64-vkx"]
+# nativ64-vkx links vkx-native's archive (VKX_NATIVE_LIB_DIR): built with the runner, explicitly.
+default-members = ["crates/nativ64", "crates/nativ64-gpu", "crates/nativ64-script", "crates/nativ64-title"]

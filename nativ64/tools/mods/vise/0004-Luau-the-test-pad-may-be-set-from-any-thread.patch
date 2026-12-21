@@ -1,0 +1,90 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 15:03:40 +0000
+Subject: [PATCH 04/11] Luau: the test pad may be set from any thread
+
+A game host can feed its own controller to the scripts through
+vise_luau_set_test_pad from its input thread instead of VISE opening SDL
+inside the game. The test pad is now guarded by a mutex and copied into the
+pad state on the script thread (at each poll and when a script reads it).
+---
+ plugins/luau/src/input_pad.cpp | 25 ++++++++++++++++++-------
+ 1 file changed, 18 insertions(+), 7 deletions(-)
+
+diff --git a/plugins/luau/src/input_pad.cpp b/plugins/luau/src/input_pad.cpp
+index 96e1447..c814fba 100644
+--- a/plugins/luau/src/input_pad.cpp
++++ b/plugins/luau/src/input_pad.cpp
+@@ -1,5 +1,7 @@
+ #include "input_pad.hpp"
+ 
++#include <atomic>
++#include <mutex>
+ #include <algorithm>
+ #include <chrono>
+ #include <cmath>
+@@ -298,7 +300,10 @@ struct PadBackend {
+ };
+ 
+ PadBackend g_pad;
+-bool g_test_pad_on = false; // the host thread only, like g_pad
++// The test pad: set from any thread (a game host feeds its own controller from its input
++// thread), copied into g_pad on the host thread at each poll.
++std::mutex g_test_pad_mutex;
++std::atomic<bool> g_test_pad_on{false};
+ PadState g_test_pad{};
+ Sdl3GamepadApi g_sdl3_test_api_storage{};
+ bool g_has_sdl3_test_api = false;
+@@ -1020,7 +1025,8 @@ void poll_pad_backend() noexcept
+ {
+     if (!g_pad.requested)
+         return;
+-    if (g_test_pad_on) {
++    if (g_test_pad_on.load(std::memory_order_acquire)) {
++        std::lock_guard<std::mutex> lock(g_test_pad_mutex);
+         g_pad.state = g_test_pad;
+         return;
+     }
+@@ -1068,6 +1074,11 @@ void poll_pad_backend() noexcept
+ 
+ const PadState& current_pad_state() noexcept
+ {
++    // The test pad as it is now, even between polls (a test sets it and reads it back).
++    if (g_test_pad_on.load(std::memory_order_acquire)) {
++        std::lock_guard<std::mutex> lock(g_test_pad_mutex);
++        g_pad.state = g_test_pad;
++    }
+     return g_pad.state;
+ }
+ 
+@@ -1088,16 +1099,17 @@ std::string_view current_pad_backend() noexcept
+ 
+ void reset_test_pad() noexcept
+ {
++    std::lock_guard<std::mutex> lock(g_test_pad_mutex);
+     g_test_pad = PadState{};
+-    g_test_pad_on = true;
+-    g_pad.state = g_test_pad;
++    g_test_pad_on.store(true, std::memory_order_release);
+ }
+ 
+ bool set_test_pad(std::string_view name, float value) noexcept
+ {
+     if (!std::isfinite(value))
+         return false;
+-    PadState next = g_test_pad_on ? g_test_pad : PadState{};
++    std::lock_guard<std::mutex> lock(g_test_pad_mutex);
++    PadState next = g_test_pad_on.load(std::memory_order_relaxed) ? g_test_pad : PadState{};
+     const auto trigger_bit = [](int axis) noexcept {
+         return axis == static_cast<int>(pad_axis_lt) ? pad_left_trigger : pad_right_trigger;
+     };
+@@ -1132,8 +1144,7 @@ bool set_test_pad(std::string_view name, float value) noexcept
+         assign_pad_name(next, "VISE test pad");
+     }
+     g_test_pad = next;
+-    g_test_pad_on = true;
+-    g_pad.state = g_test_pad;
++    g_test_pad_on.store(true, std::memory_order_release);
+     return true;
+ }
+ 

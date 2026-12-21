@@ -1,0 +1,22 @@
+[package]
+name = "nativ64-gpu"
+version = "0.1.0"
+edition = "2021"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/Ybucaille/nativ64"
+description = "XMem, DirectStorage and Wayland services for nativ64"
+publish = false
+
+[dependencies]
+nativ64 = { path = "../nativ64" }
+libc = "0.2"
+libdeflater = "1.27"
+# The least recently used order of the inflate cache (NATIV64_STORAGE_CACHE_MB); std HashMap, no hashbrown.
+lru = { version = "=0.19.2", default-features = false }
+wayland-client = { version = "0.31", features = ["system", "dlopen"] }
+wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
+x11rb = { version = "=0.13.2", default-features = false, features = ["dl-libxcb", "randr", "xinput", "xkb"] }
+
+[dev-dependencies]
+miniz_oxide = "0.9"
+x11rb = { version = "=0.13.2", default-features = false, features = ["xtest"] }

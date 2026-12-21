@@ -1,0 +1,37 @@
+# Family U6: buffer, typed-buffer, and global memory loads and stores.
+# name	exactness
+# Decisions:
+# - Formatted buffer loads/stores support all 77 GFX10 unified buffer formats (1..77); formats 0 and >77 decode to 0 and store nothing.
+# - Global loads inside the s_getpc fake code window read from the constant array of program words.
+# - Unaligned dword and sub-dword stores update containing 4-byte words atomically (CAS) to match hardware byte writes.
+buffer_load_dwordx3	exact
+buffer_load_dwordx4	exact
+global_load_dword	exact
+global_load_dwordx2	exact
+global_load_dwordx3	exact
+global_load_dwordx4	exact
+global_load_ushort	exact
+global_store_dword	exact
+global_store_dwordx2	exact
+global_store_dwordx3	exact
+global_store_dwordx4	exact
+buffer_store_dword	exact
+buffer_store_dwordx2	exact
+buffer_store_dwordx3	exact
+buffer_store_dwordx4	exact
+buffer_store_short	exact
+buffer_store_format_xyzw	exact
+buffer_store_format_d16_xyzw	exact
+tbuffer_load_format_x	exact
+tbuffer_load_format_xy	exact
+tbuffer_load_format_xyz	exact
+tbuffer_load_format_xyzw	exact
+buffer_load_format_x	exact
+buffer_load_format_xy	exact
+buffer_load_format_xyz	exact
+buffer_load_format_xyzw	exact
+buffer_load_format_d16_x	exact
+buffer_load_format_d16_xyzw	exact
+buffer_load_dword	exact
+buffer_load_dwordx2	exact
+buffer_load_ushort	exact

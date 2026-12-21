@@ -1,0 +1,20 @@
+#version 460
+#extension GL_EXT_samplerless_texture_functions : require
+// Frame generation's scene-cut hold (fg_cut_hold.h): when the generator flagged a cut in the word it wrote for this
+// evaluation, the rendered frame replaces the generated one. GPU only: an unflagged word ends every invocation.
+layout(local_size_x=8,local_size_y=8) in;
+layout(binding=0) uniform Word { uint cut; } word;
+layout(binding=1) uniform texture2D real;
+layout(binding=2) uniform writeonly image2D generated;
+layout(push_constant) uniform Rects {
+    ivec2 src, dst, size;
+} pc;
+
+void main() {
+    if (word.cut == 0u)
+        return;
+    ivec2 p = ivec2(gl_GlobalInvocationID.xy);
+    if (any(greaterThanEqual(p, pc.size)))
+        return;
+    imageStore(generated, pc.dst + p, texelFetch(real, pc.src + p, 0));
+}

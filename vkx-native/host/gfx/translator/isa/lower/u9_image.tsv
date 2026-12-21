@@ -1,0 +1,40 @@
+# Family U9: image load, store, resinfo, and image atomics (design 5.3).
+# name	exactness
+# Decisions:
+# - image_load: exact on in-bounds texels (OpImageFetch with Lod=0 for SRVs; OpImageRead when glc or dlc is set for
+#   globallycoherent UAVs). Dispatches sampled-type class (float/sint/uint) at run time from T# word 1 bits 28:20 via
+#   image_dispatch_class. Handles 1D, 2D, 3D, 1D_ARRAY, 2D_ARRAY, 2D_MSAA, 2D_MSAA_ARRAY, NSA, a16 (unsigned 16-bit
+#   packed coordinates), and d16 (pack_f16_rtz for float: the Radeon rounds toward zero, and a NaN is any NaN by
+#   section 6 rule 1 where the Radeon keeps the payload; saturated to i16/u16 for sint/uint; the upper 16 bits of the
+#   last VGPR kept on odd channel counts, as measured on the Radeon 610M). Refuses Cube, tfe, lwe, dmask 0,
+#   and non-unorm. A T# does not say whether its slot is sampled or storage: a load is OpImageRead on the storage
+#   arrays with glc or dlc, or when the program stores or does an atomic through the same descriptor (the same root
+#   argument and offset, find_storage_slots); otherwise OpImageFetch.
+# - image_load_mip: exact on in-bounds texels (OpImageFetch with explicit integer Lod from the trailing address
+#   component). Handles 1D, 2D, 3D, 1D_ARRAY, 2D_ARRAY, NSA, a16, d16, and all nonzero dmasks.
+# - image_store: exact (OpImageWrite with StorageImageWriteWithoutFormat, runtime format-class dispatch from T# word 1
+#   bits 28:20). Handles 1D, 2D, 3D, 1D_ARRAY, 2D_ARRAY, 2D_MSAA, 2D_MSAA_ARRAY, NSA, a16, glc, and any nonzero dmask.
+# - image_get_resinfo: exact (computed from T# words 1..5 as the interpreter's `resinfo` does, the descriptor's TYPE
+#   choosing the layout; where the interpreter differs from the Radeon, the Radeon: an all-zero descriptor gives zeros,
+#   a multisampled base level 15 reads as absent; equal to the Radeon on 20,000 random descriptors of every type and
+#   dim). ARRAY_PITCH on a 1D, 2D or multisampled array is not modelled: the layer writes it only on 3D storage views.
+#   Handles 1D, 2D, 3D, 1D_ARRAY, 2D_ARRAY.
+# - image_atomic_add, image_atomic_or, image_atomic_umin, image_atomic_umax, image_atomic_cmpswap: exact for 32-bit
+#   forms (OpImageTexelPointer + OpAtomic* on explicit R32ui/R32i storage images, Device scope, writing old value to
+#   vdata[0] when glc is set; cmpswap takes vdata[0]=src, vdata[1]=cmp with dmask:0x3).
+# - image_atomic_umax with dmask:0x3 (3 forms, 685 uses, all alpha prepasses): exact. An unsigned 64-bit max on the
+#   texel's two dwords, word 0 low; vdata[0] the value's low dword, vdata[1] its high; glc returns the old pair there.
+#   Measured on the Radeon's own execution (32_32_UINT T#) and through RADV, whose compiler emits this same form for
+#   imageAtomicMax on an r64ui image (local/native/atom64/probe). Lowered to OpAtomicUMax on an R64ui storage image
+#   (Int64ImageEXT; the description's ext_image_int64_atomics); the layer must bind such a texel as an R64_UINT view.
+#   Other 64-bit atomics are refused by name: none is in the corpus. Not to be run: dmask:0x1 on a 32_32 texel resets
+#   the Radeon (2026-11-24, alone and in a batch).
+image_load	exact
+image_load_mip	exact
+image_store	exact
+image_get_resinfo	exact
+image_atomic_add	exact
+image_atomic_or	exact
+image_atomic_umin	exact
+image_atomic_umax	exact
+image_atomic_cmpswap	exact

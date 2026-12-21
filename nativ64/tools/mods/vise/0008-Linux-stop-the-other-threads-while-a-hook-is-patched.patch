@@ -1,0 +1,1007 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Panzanella
+Date: Fri, 18 Dec 2026 18:13:09 +0000
+Subject: [PATCH 08/11] Linux: stop the other threads while a hook is patched;
+ NearHook on Linux
+
+Linux has no SuspendThread. hook_memory_linux now sends every other thread a
+real-time signal (the first free one from SIGRTMIN+6) and parks it in the
+handler with its instruction pointer recorded; a patch waits while one is
+inside the bytes it writes, as Windows does. Threads that block the signal or
+sit in the kernel are left running after 100 ms. write_code (InlineHook) and
+patch_code (JumpHook, CallHook) patch under it; NearHook installs through
+patch_code. Tests: the NearHook lifecycle, busy-caller, unaligned and
+adjacent-bytes tests run on Linux, plus a thread parked inside the patch
+(refused, red without the check) and a thread blocking the signal.
+---
+ core/include/vise/near_hook.hpp     |  21 +-
+ core/src/hook_memory.hpp            |  33 ++-
+ core/src/hook_memory_linux.cpp      | 420 +++++++++++++++++++++++-----
+ core/src/near_hook.cpp              |  30 +-
+ hosts/test-host/near_hook_tests.cpp | 178 ++++++++++--
+ 5 files changed, 577 insertions(+), 105 deletions(-)
+
+diff --git a/core/include/vise/near_hook.hpp b/core/include/vise/near_hook.hpp
+index 832d4ce..f50774a 100644
+--- a/core/include/vise/near_hook.hpp
++++ b/core/include/vise/near_hook.hpp
+@@ -7,13 +7,20 @@
+ #include <span>
+ #include <string>
+ 
+-// NearHook only installs on Windows x64; elsewhere install() fails, and the
+-// fields only that build uses are left out.
++// NearHook installs on Windows x64 and on Linux x64 (a Windows title run
++// natively, its code at the addresses its image asks for); elsewhere install()
++// fails, and the fields only those builds use are left out.
+ #if defined(_WIN32) && (defined(_M_X64) || defined(__x86_64__))
+ #  define VISE_NEAR_HOOK_WIN64 1
+ #else
+ #  define VISE_NEAR_HOOK_WIN64 0
+ #endif
++#if !VISE_NEAR_HOOK_WIN64 && defined(__linux__) && defined(__x86_64__)
++#  define VISE_NEAR_HOOK_LINUX64 1
++#else
++#  define VISE_NEAR_HOOK_LINUX64 0
++#endif
++#define VISE_NEAR_HOOK_X64 (VISE_NEAR_HOOK_WIN64 || VISE_NEAR_HOOK_LINUX64)
+ 
+ namespace vise::core {
+ 
+@@ -39,7 +46,13 @@ namespace vise::core {
+ // and resumes any threads already suspended. A thread started during the
+ // install is not covered. Once the jump is written the hook is installed and
+ // install() returns true; if restoring page protection or flushing the
+-// instruction cache then fails, out_error says so. Uninstall restores only
++// instruction cache then fails, out_error says so.
++//
++// On Linux x64 the target is Windows x64 code, so the detour must use that ABI
++// (__attribute__((ms_abi))). Linux can't suspend the other threads: the word
++// is swapped in one compare-exchange, so a thread sees the old bytes or the
++// jump, but a thread stopped between two instructions inside the 5 bytes is
++// not looked for (InlineHook on Linux makes the same trade). Uninstall restores only
+ // those 5 bytes, and only while they still hold this hook's jump; it returns
+ // true once they are restored. The stub memory is never freed: a thread may
+ // still be inside the detour or trampoline after uninstall.
+@@ -82,7 +95,7 @@ public:
+ private:
+     void* target_ = nullptr;
+     void* trampoline_ = nullptr;
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+     void* block_ = nullptr;
+     uint64_t original_word_ = 0;
+     uint64_t patched_word_ = 0;
+diff --git a/core/src/hook_memory.hpp b/core/src/hook_memory.hpp
+index 549f5ea..0c7c0c8 100644
+--- a/core/src/hook_memory.hpp
++++ b/core/src/hook_memory.hpp
+@@ -104,10 +104,39 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
+ // memory), up to `wanted`; 0 when none. Stops at the end of its mapping.
+ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept;
+ // The bytes at `site` (they must be `expected`) replaced by `replacement` of the same length, in
+-// one write under the patch lock, page protection given back. Not atomic: for code no thread runs
+-// yet (an inline hook's prologue, as on Windows).
++// one write under the patch lock, page protection given back, with the process's other threads
++// stopped and none of them inside the bytes written (an inline hook's prologue).
+ PatchResult write_code(uint8_t* site, std::span<const uint8_t> expected,
+                        std::span<const uint8_t> replacement) noexcept;
++
++// Linux's stand-in for SuspendThread: every other thread of the process is sent a real-time
++// signal (the first one from SIGRTMIN+6 up with no handler, taken for good) and waits in its
++// handler, its instruction pointer recorded, until resume(). A thread that hasn't arrived within
++// 100 ms is left running: it blocks the signal (a host library's thread, which runs no title
++// code) or sits in the kernel, where the signal waits for it to come back. Threads started
++// meanwhile are not covered. Passes take turns under one lock, taken in stop() and released in
++// resume(). Between the two the caller must not allocate or take a lock another thread may hold.
++class OtherThreadsStopped {
++public:
++    OtherThreadsStopped() noexcept = default;
++    ~OtherThreadsStopped() noexcept { resume(); }
++    OtherThreadsStopped(const OtherThreadsStopped&) = delete;
++    OtherThreadsStopped& operator=(const OtherThreadsStopped&) = delete;
++
++    // False when the threads can't be listed or signalled; nothing is left stopped then.
++    bool stop() noexcept;
++    // Whether a stopped thread's instruction pointer is in [lo, hi).
++    bool any_inside(std::uintptr_t lo, std::uintptr_t hi) const noexcept;
++    void resume() noexcept;
++    // Threads stopped / signalled by the last stop().
++    std::size_t stopped() const noexcept { return stopped_; }
++    std::size_t signalled() const noexcept { return signalled_; }
++
++private:
++    bool active_ = false;
++    std::size_t stopped_ = 0u;
++    std::size_t signalled_ = 0u;
++};
+ #endif
+ 
+ #if VISE_NEAR_HOOK_WIN64
+diff --git a/core/src/hook_memory_linux.cpp b/core/src/hook_memory_linux.cpp
+index b47d1b9..c194451 100644
+--- a/core/src/hook_memory_linux.cpp
++++ b/core/src/hook_memory_linux.cpp
+@@ -3,24 +3,32 @@
+ // the same 5-byte jump to a stub within +-2 GB as on Windows.
+ //
+ // What differs from hook_memory.cpp: memory comes from mmap and mprotect, the
+-// mappings are read from /proc/self/maps, and the process's other threads are
+-// not suspended (Linux has no SuspendThread). Each patch is still written
+-// with compare-and-swap on the aligned 8-byte words that hold it, so a thread
+-// sees either the old bytes or the new ones; a thread stopped inside the
+-// patched instruction itself, which Windows waits out, is not looked for.
+-// This is how VISE's own Linux inline hook (linux_inline_hook.cpp) patches.
++// mappings are read from /proc/self/maps, and Linux has no SuspendThread, so
++// the process's other threads are stopped with a real-time signal instead
++// (OtherThreadsStopped): each waits in the signal handler, its instruction
++// pointer recorded, while the patch is written. As on Windows, a patch waits
++// while one of them is stopped inside the bytes it writes.
+ 
+ #include "hook_memory.hpp"
+ 
+ #if VISE_HOOK_MEMORY_LINUX
+ 
++#include <dirent.h>
+ #include <sys/mman.h>
++#include <sys/syscall.h>
++#include <linux/futex.h>
++#include <signal.h>
++#include <ucontext.h>
+ #include <unistd.h>
+ 
+ #include <algorithm>
+ #include <cerrno>
++#include <chrono>
++#include <climits>
+ #include <cstdio>
++#include <cstdlib>
+ #include <cstring>
++#include <ctime>
+ #include <limits>
+ #include <mutex>
+ #include <vector>
+@@ -98,6 +106,146 @@ std::mutex& patch_mutex() noexcept
+     return m;
+ }
+ 
++// ---- Stopping the other threads (OtherThreadsStopped) ----
++
++constexpr std::size_t max_stopped = 4096u;
++
++// One per thread of a stop pass. The handler finds its own by tid.
++struct StopSlot {
++    std::atomic<int> tid{0};          // 0: unused or gone
++    std::atomic<uint64_t> rip{0u};
++    std::atomic<uint64_t> arrived{0u}; // the pass the thread stopped for
++    std::atomic<uint64_t> left{0u};    // the pass it went on after
++};
++
++StopSlot g_slots[max_stopped];
++std::atomic<std::size_t> g_slot_count{0u};
++std::atomic<uint64_t> g_pass{0u};
++// The futex word the stopped threads wait on: 1 while they must stay.
++std::atomic<int> g_hold{0};
++std::atomic<int> g_stop_signal{0};
++static_assert(sizeof(std::atomic<int>) == sizeof(int));
++
++// Taken by stop(), released by resume(): passes take turns.
++std::mutex& stop_mutex() noexcept
++{
++    static std::mutex m;
++    return m;
++}
++
++int current_tid() noexcept
++{
++    return static_cast<int>(::syscall(SYS_gettid));
++}
++
++// Runs in the stopped thread: async-signal-safe only.
++void on_stop_signal(int, siginfo_t* info, void* raw) noexcept
++{
++    if (info == nullptr || info->si_code != SI_QUEUE || info->si_pid != ::getpid())
++        return;
++    const int saved_errno = errno;
++    const auto pass = static_cast<uint64_t>(reinterpret_cast<std::uintptr_t>(info->si_value.sival_ptr));
++    // A signal left over from an earlier pass goes straight on.
++    if (pass == 0u || g_pass.load(std::memory_order_acquire) != pass ||
++        g_hold.load(std::memory_order_acquire) == 0) {
++        errno = saved_errno;
++        return;
++    }
++    const int tid = current_tid();
++    const std::size_t count = g_slot_count.load(std::memory_order_acquire);
++    StopSlot* slot = nullptr;
++    for (std::size_t i = 0; i < count; ++i) {
++        if (g_slots[i].tid.load(std::memory_order_relaxed) == tid) {
++            slot = &g_slots[i];
++            break;
++        }
++    }
++    if (slot == nullptr) {
++        errno = saved_errno;
++        return;
++    }
++    const auto* context = static_cast<const ucontext_t*>(raw);
++    slot->rip.store(static_cast<uint64_t>(context->uc_mcontext.gregs[REG_RIP]), std::memory_order_relaxed);
++    slot->arrived.store(pass, std::memory_order_release);
++    const timespec tick{0, 1000000}; // 1 ms: the pass is checked again after each wait
++    while (g_hold.load(std::memory_order_acquire) != 0 && g_pass.load(std::memory_order_acquire) == pass)
++        (void)::syscall(SYS_futex, reinterpret_cast<int*>(&g_hold), FUTEX_WAIT_PRIVATE, 1, &tick,
++                        nullptr, 0);
++    slot->left.store(pass, std::memory_order_release);
++    errno = saved_errno;
++}
++
++// The signal the stop passes use, its handler installed on first use; 0 when every candidate
++// already has one. Called under stop_mutex.
++int stop_signal() noexcept
++{
++    if (const int sig = g_stop_signal.load(std::memory_order_acquire); sig != 0)
++        return sig;
++    for (int sig = SIGRTMIN + 6; sig < SIGRTMAX; ++sig) {
++        struct sigaction old{};
++        if (::sigaction(sig, nullptr, &old) != 0)
++            continue;
++        if ((old.sa_flags & SA_SIGINFO) != 0 || old.sa_handler != SIG_DFL)
++            continue;
++        struct sigaction action{};
++        action.sa_sigaction = &on_stop_signal;
++        action.sa_flags = SA_SIGINFO | SA_RESTART | SA_ONSTACK;
++        sigemptyset(&action.sa_mask);
++        if (::sigaction(sig, &action, nullptr) == 0) {
++            g_stop_signal.store(sig, std::memory_order_release);
++            return sig;
++        }
++    }
++    return 0;
++}
++
++void pause_briefly(long nanoseconds) noexcept
++{
++    const timespec wait{0, nanoseconds};
++    (void)::nanosleep(&wait, nullptr);
++}
++
++enum class StoppedRun {
++    done,
++    not_stopped,
++    thread_inside,
++};
++
++const char* stopped_run_error(StoppedRun run) noexcept
++{
++    switch (run) {
++    case StoppedRun::done:
++        return nullptr;
++    case StoppedRun::not_stopped:
++        return "the process's threads could not be stopped for the patch";
++    case StoppedRun::thread_inside:
++        return "a thread stayed inside the hook target's patched bytes";
++    }
++    return "hook patch failed";
++}
++
++// Runs `body` with the other threads stopped and none of them in [avoid_lo, avoid_hi); while one
++// is, lets them go and tries again, 50 times a millisecond apart, as Windows does. `body` must not
++// allocate or lock: the caller holds the patch lock and made the pages writable beforehand.
++template <typename Body>
++StoppedRun run_stopped(std::uintptr_t avoid_lo, std::uintptr_t avoid_hi, Body&& body) noexcept
++{
++    for (int attempt = 0; attempt < patch_attempts; ++attempt) {
++        OtherThreadsStopped others;
++        if (!others.stop())
++            return StoppedRun::not_stopped;
++        if (others.any_inside(avoid_lo, avoid_hi)) {
++            others.resume();
++            pause_briefly(1000000);
++            continue;
++        }
++        body();
++        others.resume();
++        return StoppedRun::done;
++    }
++    return StoppedRun::thread_inside;
++}
++
+ // Makes [lo, hi) writable as well as what it was, and gives it back as it was.
+ class Writable {
+ public:
+@@ -158,8 +306,11 @@ bool cas64(std::uintptr_t word_addr, uint64_t expected, uint64_t desired) noexce
+                                        false, __ATOMIC_SEQ_CST, __ATOMIC_SEQ_CST);
+ }
+ 
+-SwapResult swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
+-                           std::span<const uint8_t> replacement) noexcept
++// `replacement` over `expected` at `site`, in one aligned 8-byte compare-exchange, or two for a
++// rel32 operand split across words (the first undone if the second's word changed). The caller
++// holds the patch lock and made the words writable. True: committed.
++bool swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
++                     std::span<const uint8_t> replacement) noexcept
+ {
+     const auto address = reinterpret_cast<std::uintptr_t>(site);
+     const auto word_addr = align_down(address, sizeof(uint64_t));
+@@ -169,15 +320,13 @@ SwapResult swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
+         uint64_t desired = current;
+         auto* bytes = reinterpret_cast<uint8_t*>(&desired) + word_offset;
+         if (std::memcmp(bytes, expected.data(), expected.size()) != 0)
+-            return {SwapStatus::changed, false};
++            return false;
+         std::memcpy(bytes, replacement.data(), replacement.size());
+-        return swap_code_word(word_addr, current, desired);
++        return cas64(word_addr, current, desired);
+     }
+     if (replacement.size() != sizeof(int32_t))
+-        return {SwapStatus::changed, false};
++        return false;
+ 
+-    // A rel32 operand across two words: two swaps, the second undone if the
+-    // first one's word changed meanwhile.
+     const auto next_word_addr = word_addr + sizeof(uint64_t);
+     const std::size_t first_len = sizeof(uint64_t) - word_offset;
+     const std::size_t second_len = replacement.size() - first_len;
+@@ -189,23 +338,16 @@ SwapResult swap_code_bytes(uint8_t* site, std::span<const uint8_t> expected,
+     auto* bytes1 = reinterpret_cast<uint8_t*>(&des1);
+     if (std::memcmp(bytes0, expected.data(), first_len) != 0 ||
+         std::memcmp(bytes1, expected.data() + first_len, second_len) != 0)
+-        return {SwapStatus::changed, false};
++        return false;
+     std::memcpy(bytes0, replacement.data(), first_len);
+     std::memcpy(bytes1, replacement.data() + first_len, second_len);
+-
+-    std::scoped_lock lock(patch_mutex());
+-    Writable w(word_addr, next_word_addr + sizeof(uint64_t));
+-    if (!w.ok())
+-        return {SwapStatus::protect_failed, false};
+     if (!cas64(word_addr, cur0, des0))
+-        return {w.restore() ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
++        return false;
+     if (!cas64(next_word_addr, cur1, des1)) {
+         (void)cas64(word_addr, des0, cur0);
+-        return {w.restore() ? SwapStatus::changed : SwapStatus::restore_protect_failed, false};
++        return false;
+     }
+-    if (!w.restore())
+-        return {SwapStatus::restore_protect_failed, true};
+-    return {SwapStatus::ok, true};
++    return true;
+ }
+ 
+ } // namespace
+@@ -224,30 +366,43 @@ PatchResult write_code(uint8_t* site, std::span<const uint8_t> expected,
+     Writable w(lo, lo + replacement.size());
+     if (!w.ok())
+         return {"hook target could not be made writable", false};
+-    // A thread that enters the function meanwhile waits on a jump to itself (EB FE, swapped in as
+-    // part of one aligned word) while the rest is written; the first two bytes go in last.
+-    const std::uintptr_t word = align_down(lo, sizeof(uint64_t));
+-    const std::size_t at = lo - word;
+-    if (replacement.size() > 2u && at + 2u <= sizeof(uint64_t)) {
+-        const uint64_t before = read_code_word(word);
+-        uint64_t spinning = before;
+-        const uint8_t spin[2] = {0xEBu, 0xFEu};
+-        std::memcpy(reinterpret_cast<uint8_t*>(&spinning) + at, spin, 2u);
+-        if (!cas64(word, before, spinning))
+-            return {"hook target bytes changed before patching", false};
+-        std::memcpy(site + 2u, replacement.data() + 2u, replacement.size() - 2u);
+-        __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site + replacement.size()));
+-        uint64_t done = read_code_word(word);
+-        const uint64_t spinning_now = done;
+-        std::memcpy(reinterpret_cast<uint8_t*>(&done) + at, replacement.data(), 2u);
+-        (void)cas64(word, spinning_now, done);
+-    } else {
+-        std::memcpy(site, replacement.data(), replacement.size());
+-    }
+-    __builtin___clear_cache(reinterpret_cast<char*>(site), reinterpret_cast<char*>(site + replacement.size()));
++    PatchResult out{"hook target bytes changed before patching", false};
++    const StoppedRun run = run_stopped(lo, lo + replacement.size(), [&]() noexcept {
++        if (std::memcmp(site, expected.data(), expected.size()) != 0)
++            return;
++        // A thread the stop pass didn't hold (one that blocks the signal) and that enters the
++        // function meanwhile waits on a jump to itself (EB FE, swapped in as part of one aligned
++        // word) while the rest is written; the first two bytes go in last.
++        const std::uintptr_t word = align_down(lo, sizeof(uint64_t));
++        const std::size_t at = lo - word;
++        if (replacement.size() > 2u && at + 2u <= sizeof(uint64_t)) {
++            const uint64_t before = read_code_word(word);
++            uint64_t spinning = before;
++            const uint8_t spin[2] = {0xEBu, 0xFEu};
++            std::memcpy(reinterpret_cast<uint8_t*>(&spinning) + at, spin, 2u);
++            if (!cas64(word, before, spinning))
++                return;
++            std::memcpy(site + 2u, replacement.data() + 2u, replacement.size() - 2u);
++            __builtin___clear_cache(reinterpret_cast<char*>(site),
++                                    reinterpret_cast<char*>(site + replacement.size()));
++            uint64_t done = read_code_word(word);
++            const uint64_t spinning_now = done;
++            std::memcpy(reinterpret_cast<uint8_t*>(&done) + at, replacement.data(), 2u);
++            (void)cas64(word, spinning_now, done);
++        } else {
++            std::memcpy(site, replacement.data(), replacement.size());
++        }
++        __builtin___clear_cache(reinterpret_cast<char*>(site),
++                                reinterpret_cast<char*>(site + replacement.size()));
++        out = {nullptr, true};
++    });
++    if (run != StoppedRun::done)
++        return {stopped_run_error(run), false};
+     if (!w.restore())
+-        return {"hook is installed, but its page protection could not be restored", true};
+-    return {nullptr, true};
++        return {out.committed ? "hook is installed, but its page protection could not be restored"
++                              : "hook target changed and page protection could not be restored",
++                out.committed};
++    return out;
+ }
+ 
+ std::size_t code_bytes_at(const void* address, std::size_t wanted) noexcept
+@@ -390,28 +545,159 @@ PatchResult patch_code(uint8_t* site, std::span<const uint8_t> expected, std::si
+         const auto first = std::mismatch(site, site + expected.size(), expected.begin()).first;
+         return {"hook target bytes do not match", false, static_cast<std::size_t>(first - site)};
+     }
+-    void* previous = nullptr;
+-    if (published != nullptr)
+-        previous = published->exchange(value, std::memory_order_acq_rel);
+-    const SwapResult swap =
+-        swap_code_bytes(site + offset, expected.subspan(offset, replacement.size()), replacement);
+-    if (!swap.committed && published != nullptr)
+-        published->store(previous, std::memory_order_release);
+-    switch (swap.status) {
+-    case SwapStatus::ok:
+-        return {nullptr, true};
+-    case SwapStatus::protect_failed:
++    uint8_t* const at = site + offset;
++    const auto start = reinterpret_cast<std::uintptr_t>(site);
++    const auto end = reinterpret_cast<std::uintptr_t>(at) + replacement.size();
++    const auto word_addr = align_down(reinterpret_cast<std::uintptr_t>(at), sizeof(uint64_t));
++    const auto words_end = align_down(end - 1u, sizeof(uint64_t)) + sizeof(uint64_t);
++    std::scoped_lock lock(patch_mutex());
++    Writable w(word_addr, words_end);
++    if (!w.ok())
+         return {"hook target could not be made writable", false};
+-    case SwapStatus::changed:
+-        return {"hook target bytes changed before patching", false};
+-    case SwapStatus::restore_protect_failed:
+-        return {swap.committed ? "hook is installed, but its page protection could not be restored"
+-                               : "hook target changed and page protection could not be restored",
+-                swap.committed};
+-    case SwapStatus::flush_failed:
+-        return {"hook is installed, but the instruction cache could not be flushed", true};
++    PatchResult out{"hook target bytes changed before patching", false};
++    const StoppedRun run = run_stopped(start, end, [&]() noexcept {
++        if (std::memcmp(site, expected.data(), expected.size()) != 0)
++            return;
++        void* previous = nullptr;
++        if (published != nullptr)
++            previous = published->exchange(value, std::memory_order_acq_rel);
++        if (swap_code_bytes(at, expected.subspan(offset, replacement.size()), replacement)) {
++            out = {nullptr, true};
++            return;
++        }
++        if (published != nullptr)
++            published->store(previous, std::memory_order_release);
++    });
++    if (run != StoppedRun::done)
++        return {stopped_run_error(run), false};
++    if (!w.restore())
++        return {out.committed ? "hook is installed, but its page protection could not be restored"
++                              : "hook target changed and page protection could not be restored",
++                out.committed};
++    return out;
++}
++
++bool OtherThreadsStopped::stop() noexcept
++{
++    if (active_)
++        return true;
++    stop_mutex().lock();
++    stopped_ = 0u;
++    signalled_ = 0u;
++    const int sig = stop_signal();
++    DIR* dir = sig != 0 ? ::opendir("/proc/self/task") : nullptr;
++    if (dir == nullptr) {
++        stop_mutex().unlock();
++        return false;
++    }
++    const int self = current_tid();
++    std::size_t count = 0u;
++    bool listed = true;
++    while (const dirent* entry = ::readdir(dir)) {
++        if (entry->d_name[0] < '0' || entry->d_name[0] > '9')
++            continue;
++        const long tid = std::strtol(entry->d_name, nullptr, 10);
++        if (tid <= 0 || tid == self)
++            continue;
++        if (count == max_stopped) {
++            listed = false;
++            break;
++        }
++        StopSlot& slot = g_slots[count++];
++        slot.tid.store(static_cast<int>(tid), std::memory_order_relaxed);
++        slot.rip.store(0u, std::memory_order_relaxed);
++        slot.arrived.store(0u, std::memory_order_relaxed);
++        slot.left.store(0u, std::memory_order_relaxed);
++    }
++    ::closedir(dir);
++    if (!listed) {
++        stop_mutex().unlock();
++        return false;
++    }
++
++    const uint64_t pass = g_pass.load(std::memory_order_relaxed) + 1u;
++    g_slot_count.store(count, std::memory_order_release);
++    g_hold.store(1, std::memory_order_release);
++    g_pass.store(pass, std::memory_order_release);
++    active_ = true;
++
++    const pid_t pid = ::getpid();
++    const uid_t uid = ::getuid();
++    for (std::size_t i = 0; i < count; ++i) {
++        siginfo_t info{};
++        info.si_signo = sig;
++        info.si_code = SI_QUEUE;
++        info.si_pid = pid;
++        info.si_uid = uid;
++        info.si_value.sival_ptr = reinterpret_cast<void*>(static_cast<std::uintptr_t>(pass));
++        const int tid = g_slots[i].tid.load(std::memory_order_relaxed);
++        if (::syscall(SYS_rt_tgsigqueueinfo, pid, tid, sig, &info) == 0)
++            ++signalled_;
++        else
++            g_slots[i].tid.store(0, std::memory_order_relaxed); // gone since it was listed
++    }
++
++    // Wait for them, up to 100 ms.
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
++    for (;;) {
++        std::size_t arrived = 0u;
++        for (std::size_t i = 0; i < count; ++i) {
++            if (g_slots[i].tid.load(std::memory_order_relaxed) != 0 &&
++                g_slots[i].arrived.load(std::memory_order_acquire) == pass)
++                ++arrived;
++        }
++        stopped_ = arrived;
++        if (arrived == signalled_ || std::chrono::steady_clock::now() >= deadline)
++            break;
++        pause_briefly(20000);
++    }
++    return true;
++}
++
++bool OtherThreadsStopped::any_inside(std::uintptr_t lo, std::uintptr_t hi) const noexcept
++{
++    if (!active_)
++        return false;
++    const uint64_t pass = g_pass.load(std::memory_order_acquire);
++    const std::size_t count = g_slot_count.load(std::memory_order_acquire);
++    for (std::size_t i = 0; i < count; ++i) {
++        const StopSlot& slot = g_slots[i];
++        if (slot.tid.load(std::memory_order_relaxed) == 0 ||
++            slot.arrived.load(std::memory_order_acquire) != pass)
++            continue;
++        const auto rip = static_cast<std::uintptr_t>(slot.rip.load(std::memory_order_relaxed));
++        if (rip >= lo && rip < hi)
++            return true;
++    }
++    return false;
++}
++
++void OtherThreadsStopped::resume() noexcept
++{
++    if (!active_)
++        return;
++    const uint64_t pass = g_pass.load(std::memory_order_acquire);
++    g_hold.store(0, std::memory_order_release);
++    (void)::syscall(SYS_futex, reinterpret_cast<int*>(&g_hold), FUTEX_WAKE_PRIVATE, INT_MAX, nullptr,
++                    nullptr, 0);
++    // Let the stopped threads leave the handler before the next pass reuses their slots
++    // (up to 100 ms; one that hasn't by then checks the pass number and goes on).
++    const std::size_t count = g_slot_count.load(std::memory_order_acquire);
++    const auto deadline = std::chrono::steady_clock::now() + std::chrono::milliseconds(100);
++    for (;;) {
++        bool waiting = false;
++        for (std::size_t i = 0; i < count && !waiting; ++i) {
++            const StopSlot& slot = g_slots[i];
++            waiting = slot.tid.load(std::memory_order_relaxed) != 0 &&
++                      slot.arrived.load(std::memory_order_acquire) == pass &&
++                      slot.left.load(std::memory_order_acquire) != pass;
++        }
++        if (!waiting || std::chrono::steady_clock::now() >= deadline)
++            break;
++        pause_briefly(20000);
+     }
+-    return {"hook patch failed", false};
++    active_ = false;
++    stop_mutex().unlock();
+ }
+ 
+ } // namespace vise::core::hook_memory
+diff --git a/core/src/near_hook.cpp b/core/src/near_hook.cpp
+index 83042ea..12c3b75 100644
+--- a/core/src/near_hook.cpp
++++ b/core/src/near_hook.cpp
+@@ -16,14 +16,14 @@ void set_error(std::string* out_error, std::string_view message)
+         out_error->assign(message);
+ }
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+ 
+ using namespace hook_memory;
+ 
+ constexpr std::size_t stub_offset = 0u;
+ constexpr std::size_t trampoline_offset = 32u;
+ 
+-#endif // VISE_NEAR_HOOK_WIN64
++#endif // VISE_NEAR_HOOK_X64
+ 
+ } // namespace
+ 
+@@ -84,7 +84,7 @@ bool NearHook::install(void* target,
+         return false;
+     }
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+ 
+     // One snapshot: the patched word, read in one access, then the expected
+     // bytes. The trampoline and the compare-exchange both come from it, so a
+@@ -136,6 +136,25 @@ bool NearHook::install(void* target,
+         return false;
+     }
+ 
++#  if VISE_NEAR_HOOK_LINUX64
++    // Linux: hook_memory stops the other threads with a signal, waits while one is inside the 5
++    // bytes, checks every expected byte again and publishes the trampoline before the swap.
++    uint8_t jump[patch_len] = {0xE9u};
++    std::memcpy(jump + 1u, &disp32, sizeof(disp32));
++    const PatchResult result = patch_code(static_cast<uint8_t*>(target), expected_prologue, 0u,
++                                          std::span<const uint8_t>(jump, patch_len),
++                                          out_trampoline, tramp);
++    if (!result.committed) {
++        set_error(out_error, result.error != nullptr ? result.error : "near hook patch failed");
++        return false;
++    }
++    word_bytes[word_offset] = 0xE9u;
++    std::memcpy(word_bytes + word_offset + 1u, &disp32, sizeof(disp32));
++    uint64_t patched_word = 0;
++    std::memcpy(&patched_word, word_bytes, sizeof(patched_word));
++    const bool patched = result.ok();
++    const std::string_view failure = result.error != nullptr ? result.error : "";
++#  else
+     word_bytes[word_offset] = 0xE9u; // jmp rel32
+     std::memcpy(word_bytes + word_offset + 1u, &disp32, sizeof(disp32));
+     uint64_t patched_word = 0;
+@@ -196,6 +215,7 @@ bool NearHook::install(void* target,
+         return false;
+     }
+ 
++#  endif
+     block.retain();
+     target_ = target;
+     block_ = block_bytes;
+@@ -209,7 +229,7 @@ bool NearHook::install(void* target,
+ #else
+     (void)context;
+     (void)out_trampoline;
+-    set_error(out_error, "near hook is only supported on Windows x64");
++    set_error(out_error, "near hook is only supported on x64 Windows and Linux");
+     return false;
+ #endif
+ }
+@@ -219,7 +239,7 @@ bool NearHook::uninstall() noexcept
+     if (!installed_ || target_ == nullptr)
+         return false;
+ 
+-#if VISE_NEAR_HOOK_WIN64
++#if VISE_NEAR_HOOK_X64
+     // Restores only this hook's 5 bytes, as long as they still hold its jump,
+     // and keeps what another writer put in the rest of the word.
+     const auto target_addr = reinterpret_cast<std::uintptr_t>(target_);
+diff --git a/hosts/test-host/near_hook_tests.cpp b/hosts/test-host/near_hook_tests.cpp
+index 8aa1b54..eafb598 100644
+--- a/hosts/test-host/near_hook_tests.cpp
++++ b/hosts/test-host/near_hook_tests.cpp
+@@ -17,19 +17,25 @@
+ #if VISE_TEST_WIN64
+ #  include <tlhelp32.h>
+ #endif
++#if VISE_TEST_LINUX64
++#  include <pthread.h>
++#  include <signal.h>
++#  include <sys/mman.h>
++#  include <unistd.h>
++#endif
+ 
+ namespace {
+ 
+ using vise::core::NearHook;
+ 
+-using TargetFn = int64_t (*)(int64_t);
++using TargetFn = int64_t (VISE_TEST_ABI*)(int64_t);
+ 
+ TargetFn g_trampoline = nullptr;
+ int g_detour_calls = 0;
+ void* g_seen_context = nullptr;
+ 
+-// Called through the stub as detour(rcx, context).
+-int64_t detour_add_100(int64_t x, void* context)
++// Called through the stub as detour(rcx, context), with the Windows x64 ABI.
++VISE_TEST_ABI int64_t detour_add_100(int64_t x, void* context)
+ {
+     ++g_detour_calls;
+     g_seen_context = context;
+@@ -89,7 +95,7 @@ bool test_argument_validation()
+     return true;
+ }
+ 
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+ 
+ // Shaped like a GTA 6 native handler: push rsi ; sub rsp,30h first (the 5 bytes
+ // that move), then code that may not move (here a RIP-relative lea), so
+@@ -104,6 +110,7 @@ constexpr uint8_t synthetic_code[] = {
+     0xC3,                         // ret
+ };
+ 
++#if VISE_TEST_WIN64
+ struct CodePage {
+     void* ptr = nullptr;
+     ~CodePage()
+@@ -113,17 +120,58 @@ struct CodePage {
+     }
+ };
+ 
+-bool load_code(CodePage& page, std::size_t offset)
++bool load_bytes(CodePage& page, std::size_t offset, const uint8_t* code, std::size_t size)
+ {
+     page.ptr = VirtualAlloc(nullptr, 4096u, MEM_COMMIT | MEM_RESERVE, PAGE_EXECUTE_READWRITE);
+     CHECK(page.ptr != nullptr);
+-    std::memcpy(static_cast<uint8_t*>(page.ptr) + offset, synthetic_code, sizeof(synthetic_code));
++    std::memcpy(static_cast<uint8_t*>(page.ptr) + offset, code, size);
+     DWORD old_prot = 0;
+     CHECK(VirtualProtect(page.ptr, 4096u, PAGE_EXECUTE_READ, &old_prot) != 0);
+     (void)FlushInstructionCache(GetCurrentProcess(), page.ptr, 4096u);
+     return true;
+ }
+ 
++bool write_code_byte(uint8_t* at, uint8_t value)
++{
++    DWORD old_prot = 0;
++    CHECK(VirtualProtect(at, 1u, PAGE_EXECUTE_READWRITE, &old_prot) != 0);
++    *at = value;
++    DWORD restore_prot = 0;
++    CHECK(VirtualProtect(at, 1u, old_prot, &restore_prot) != 0);
++    (void)FlushInstructionCache(GetCurrentProcess(), at, 1u);
++    return true;
++}
++#else
++struct CodePage {
++    void* ptr = nullptr;
++    ~CodePage()
++    {
++        if (ptr != nullptr)
++            (void)munmap(ptr, 4096u);
++    }
++};
++
++bool load_bytes(CodePage& page, std::size_t offset, const uint8_t* code, std::size_t size)
++{
++    void* p = mmap(nullptr, 4096u, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
++    CHECK(p != MAP_FAILED);
++    page.ptr = p;
++    std::memcpy(static_cast<uint8_t*>(page.ptr) + offset, code, size);
++    CHECK(mprotect(page.ptr, 4096u, PROT_READ | PROT_EXEC) == 0);
++    return true;
++}
++
++bool write_code_byte(uint8_t* at, uint8_t value)
++{
++    return hook_test::write_code_byte(at, value);
++}
++#endif
++
++bool load_code(CodePage& page, std::size_t offset)
++{
++    return load_bytes(page, offset, synthetic_code, sizeof(synthetic_code));
++}
++
+ bool test_win64_near_hook_lifecycle()
+ {
+     CodePage page;
+@@ -222,17 +270,6 @@ bool test_win64_near_hook_lifecycle()
+     return true;
+ }
+ 
+-bool write_code_byte(uint8_t* at, uint8_t value)
+-{
+-    DWORD old_prot = 0;
+-    CHECK(VirtualProtect(at, 1u, PAGE_EXECUTE_READWRITE, &old_prot) != 0);
+-    *at = value;
+-    DWORD restore_prot = 0;
+-    CHECK(VirtualProtect(at, 1u, old_prot, &restore_prot) != 0);
+-    (void)FlushInstructionCache(GetCurrentProcess(), at, 1u);
+-    return true;
+-}
+-
+ bool test_win64_uninstall_keeps_adjacent_bytes()
+ {
+     // Another writer changes byte 7, in the same word as the 5-byte jump:
+@@ -265,6 +302,7 @@ bool test_win64_uninstall_keeps_adjacent_bytes()
+     return true;
+ }
+ 
++#if VISE_TEST_WIN64
+ DWORD WINAPI parked_thread(void*)
+ {
+     return 0;
+@@ -300,6 +338,7 @@ bool test_win64_thread_inside_patch_refused()
+     CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
+     return true;
+ }
++#endif
+ 
+ // One per install, passed as the hook's context and given to install() as the
+ // place to publish the trampoline, so a cycle never sees an earlier one's.
+@@ -314,7 +353,7 @@ std::atomic<uint64_t> g_busy_calls{0u};
+ std::atomic<uint64_t> g_busy_wrong{0u};
+ std::atomic<uint64_t> g_busy_no_trampoline{0u};
+ 
+-int64_t detour_busy(int64_t x, void* context)
++VISE_TEST_ABI int64_t detour_busy(int64_t x, void* context)
+ {
+     auto& cycle = *static_cast<BusyCycle*>(context);
+     const auto original = reinterpret_cast<TargetFn>(cycle.trampoline.load(std::memory_order_acquire));
+@@ -327,7 +366,7 @@ int64_t detour_busy(int64_t x, void* context)
+     return original(x) + 100;
+ }
+ 
+-DWORD WINAPI busy_caller(void* target)
++void busy_caller(void* target)
+ {
+     const auto fn = reinterpret_cast<TargetFn>(target);
+     while (!g_busy_stop.load(std::memory_order_relaxed)) {
+@@ -336,7 +375,6 @@ DWORD WINAPI busy_caller(void* target)
+             g_busy_wrong.fetch_add(1u, std::memory_order_relaxed);
+         g_busy_calls.fetch_add(1u, std::memory_order_relaxed);
+     }
+-    return 0;
+ }
+ 
+ bool test_win64_install_while_called()
+@@ -355,8 +393,7 @@ bool test_win64_install_while_called()
+     g_busy_calls = 0u;
+     g_busy_wrong = 0u;
+     g_busy_no_trampoline = 0u;
+-    HANDLE thread = CreateThread(nullptr, 0, &busy_caller, target, 0, nullptr);
+-    CHECK(thread != nullptr);
++    std::thread thread(&busy_caller, static_cast<void*>(target));
+     bool all_ok = true;
+     for (int i = 0; i < busy_cycles && all_ok; ++i) {
+         BusyCycle& cycle = g_busy_cycles[i];
+@@ -375,8 +412,7 @@ bool test_win64_install_while_called()
+     for (const BusyCycle& cycle : g_busy_cycles)
+         detoured += cycle.detoured.load(std::memory_order_relaxed);
+     g_busy_stop = true;
+-    (void)WaitForSingleObject(thread, INFINITE);
+-    (void)CloseHandle(thread);
++    thread.join();
+     CHECK(all_ok);
+     CHECK(g_busy_calls.load() > 0u);
+     CHECK(g_busy_wrong.load() == 0u);
+@@ -402,6 +438,86 @@ bool test_win64_unaligned_target_rejected()
+     return true;
+ }
+ 
++#endif // VISE_TEST_WIN64 || VISE_TEST_LINUX64
++
++#if VISE_TEST_LINUX64
++// push rsi ; jmp $ ; pop rsi ; ret. A thread that calls it waits at target + 1, inside the 5
++// bytes a hook would write, until byte 2 becomes 00 (jmp +0, on to pop rsi).
++constexpr uint8_t spin_code[] = {0x56, 0xEB, 0xFE, 0x5E, 0xC3, 0x90, 0x90, 0x90};
++
++bool test_linux_thread_inside_patch_refused()
++{
++    // The stop pass sees the thread at target + 1, where it would resume inside the jump: install
++    // waits for it, gives up, and changes nothing. Once it has gone, install goes ahead.
++    CodePage page;
++    CHECK(load_bytes(page, 0u, spin_code, sizeof(spin_code)));
++    auto* target = static_cast<uint8_t*>(page.ptr);
++    const auto fn = reinterpret_cast<TargetFn>(page.ptr);
++    std::thread spinner([fn] { (void)fn(0); });
++    std::this_thread::sleep_for(std::chrono::milliseconds(50));
++    NearHook hook;
++    std::string error;
++    const bool installed = hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
++                                        std::span<const uint8_t>(spin_code, 5u), 5u, &error);
++    const bool unchanged = std::memcmp(target, spin_code, sizeof(spin_code)) == 0;
++    const bool released = write_code_byte(target + 2u, 0x00u);
++    spinner.join();
++    CHECK(released);
++    CHECK(!installed);
++    CHECK(error.find("stayed inside") != std::string::npos);
++    CHECK(unchanged);
++
++    CHECK(write_code_byte(target + 2u, 0xFEu));
++    error = "stale";
++    CHECK(hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
++                       std::span<const uint8_t>(spin_code, 5u), 5u, &error));
++    CHECK(error.empty());
++    CHECK(hook.uninstall());
++    CHECK(std::memcmp(target, spin_code, sizeof(spin_code)) == 0);
++    return true;
++}
++
++bool test_linux_thread_blocking_the_signal_left_running()
++{
++    // A thread that blocks every signal never stops: the pass leaves it running after its wait
++    // and the hook goes in.
++    CodePage page;
++    CHECK(load_code(page, 0u));
++    auto* target = static_cast<uint8_t*>(page.ptr);
++    std::atomic<bool> blocked{false};
++    std::atomic<bool> stop{false};
++    std::thread blocker([&] {
++        sigset_t all;
++        sigfillset(&all);
++        (void)pthread_sigmask(SIG_BLOCK, &all, nullptr);
++        blocked = true;
++        while (!stop.load(std::memory_order_relaxed)) {
++        }
++    });
++    while (!blocked.load())
++        std::this_thread::yield();
++    NearHook hook;
++    std::string error = "stale";
++    const auto started = std::chrono::steady_clock::now();
++    const bool installed = hook.install(target, reinterpret_cast<void*>(&detour_add_100), nullptr,
++                                        std::span<const uint8_t>(synthetic_code, 12u), 5u, &error);
++    const auto waited = std::chrono::steady_clock::now() - started;
++    stop = true;
++    blocker.join();
++    CHECK(installed);
++    CHECK(error.empty());
++    // It was waited for (100 ms), not missed.
++    CHECK(waited >= std::chrono::milliseconds(90));
++    g_trampoline = reinterpret_cast<TargetFn>(hook.trampoline());
++    CHECK(reinterpret_cast<TargetFn>(page.ptr)(10) == 117);
++    g_trampoline = nullptr;
++    CHECK(hook.uninstall());
++    CHECK(std::memcmp(target, synthetic_code, sizeof(synthetic_code)) == 0);
++    return true;
++}
++#endif // VISE_TEST_LINUX64
++
++#if VISE_TEST_WIN64
+ using VirtualProtectFn = BOOL(WINAPI*)(LPVOID, SIZE_T, DWORD, PDWORD);
+ using FlushInstructionCacheFn = BOOL(WINAPI*)(HANDLE, LPCVOID, SIZE_T);
+ using Thread32FirstFn = BOOL(WINAPI*)(HANDLE, LPTHREADENTRY32);
+@@ -701,17 +817,25 @@ int main()
+ {
+     if (!test_argument_validation())
+         return 1;
+-#if VISE_TEST_WIN64
++#if VISE_TEST_WIN64 || VISE_TEST_LINUX64
+     if (!test_win64_near_hook_lifecycle())
+         return 1;
+     if (!test_win64_unaligned_target_rejected())
+         return 1;
+     if (!test_win64_uninstall_keeps_adjacent_bytes())
+         return 1;
+-    if (!test_win64_thread_inside_patch_refused())
+-        return 1;
+     if (!test_win64_install_while_called())
+         return 1;
++#endif
++#if VISE_TEST_LINUX64
++    if (!test_linux_thread_inside_patch_refused())
++        return 1;
++    if (!test_linux_thread_blocking_the_signal_left_running())
++        return 1;
++#endif
++#if VISE_TEST_WIN64
++    if (!test_win64_thread_inside_patch_refused())
++        return 1;
+     if (!test_win64_restore_and_flush_failures())
+         return 1;
+     if (!test_win64_incomplete_thread_enumeration_refused())

@@ -1,0 +1,45 @@
+name	id	args	ret	convert	params	doc
+are_windows_intact	21198ac5880b28ac	e+	b	-	vehicle	True when no window of the vehicle is broken
+break_window	6e20d1c36cf323ae	e+i	-	-	vehicle,window	Break the window at this index; is_window_intact is false for it afterwards
+broken_part_count	0c94a506aa60a6c2	e+	i	-	vehicle	Number of parts broken off the vehicle; 0 for a new vehicle; one door can be several parts
+door_count	187c68171888220c	e+	i	-	vehicle	Number of doors of the vehicle
+door_open_ratio	098a5d55219febd4	e+i	f	-	vehicle,door	How far the door at this index is open: 0 shut, 1 fully open
+engine_damage	c26c7e69cf94cbb1	e+	f	-	vehicle	Engine damage of the vehicle, 0 to 1: equal to 1 minus the engine health
+fuel_tank_health	92af6741e1a564ca	e+	f	-	vehicle	Fuel tank health of the vehicle, 0 to 1; 1 is new
+has_breakable_wheels	b2a7b40fb307e3dd	e+	b	-	vehicle	True when the wheels of the vehicle can break
+has_burstable_tyres	04a118052839f2cc	e+	b	-	vehicle	True when the tyres of the vehicle can burst
+has_damage_marks	ef99580478f91280	e+	b	-	vehicle	True when the body of the vehicle shows damage from a crash; false when undamaged
+has_door	668e1bdbc2da5019	e+i	b	-	vehicle,door	True when the vehicle has a door at this index
+interior_dirt	5f025cb9fdeb6d7d	e+	f	-	vehicle	Interior dirt level of the vehicle, 0 to 1
+is_alarm_on	badba0a62170658b	e+	b	-	vehicle	True while the alarm of the vehicle is on
+is_any_tyre_burst	f6eea69d3c3fc26a	e+	b	-	vehicle	True when at least one tyre of the vehicle is burst
+is_door_broken	fd52cbfd168644a9	e+i	b	-	vehicle,door	True when the door at this index is broken
+is_door_damaged	1ccf9bb8a9653cfa	e+i	b	-	vehicle,door	True when the door at this index is damaged; a broken door is damaged
+is_door_fully_open	c3856ef8851e6eeb	e+i	b	-	vehicle,door	True when the door at this index is fully open; door_open_ratio is near 1 then
+is_empty	22214561cb1d710e	e+	b	-	vehicle	True when the vehicle has no ped in it; false while a ped sits in the driver seat
+is_engine_running	d33613cfe552cf8a	e+	b	-	vehicle	True when the engine of the vehicle runs
+is_moving_backwards	065eee33e7f82b83	e+	b	-	vehicle	True while the vehicle moves backwards; false while it moves forwards
+is_on_all_wheels	d69ab11ff2a2ee6a	e+	b	-	vehicle	True when the vehicle rests on all its wheels; false while it falls
+is_seat_free	355b131b1fad3e4e	e+i	b	-	vehicle,seat	True when the seat exists and no ped sits in it; seats -1 (driver) to passenger_seat_count-1
+is_stolen	14e9193cddcca2cf	e+	b	-	vehicle	True when the vehicle is marked as stolen
+is_stopped	8cecadbe873ccee5	e+	b	-	vehicle	True when the vehicle stands still
+is_window_intact	c1fa4ed3f186ef59	e+i	b	-	vehicle,window	True when the window at this index is intact; break_window makes it false
+last_occupant	011502588ba7c4e6	e+i	e+	-	vehicle,seat	Ped that sat in the seat of the vehicle last, or nil; seat -1 is the driver seat
+model	987cb4e695eec1bf	e+	i	-	vehicle	Hash of the model name of the vehicle; each model has its own value
+mud	0a701377e82b5cf3	e+	f	-	vehicle	Mud level of the vehicle; remove_dirt sets it to 0
+occupant	8f49ac9944bf22dd	e+i	e+	-	vehicle,seat	Ped in a seat of the vehicle, or nil; seat -1 is the driver seat
+passenger_count	8832864da60c0e9a	e+	i	-	vehicle	Number of passengers in the vehicle; the driver does not count
+passenger_seat_count	ea19d1f9563aa0e3	e+	i	-	vehicle	Number of passenger seats: seats 0 to count-1
+remove_dirt	64f3f1110638a77e	e+	-	-	vehicle	Set the dirt and the mud level of the vehicle to 0 (clean)
+repair	562e51a9867eed7d	e+	-	-	vehicle	Repair the vehicle; fuel_tank_health is 1 afterwards
+repair_tyre	e96df8fd94b93678	e+i	-	-	vehicle,tyre	Repair the tyre at this index; the tyre is not burst afterwards
+set_breakable_wheels	fd8a04887c6ec83b	e+b	-	-	vehicle,on	Allow (true) or stop (false) breaking of the wheels; has_breakable_wheels returns it
+set_burstable_tyres	caef901a142f5b16	e+b	-	-	vehicle,on	Allow (true) or stop (false) bursting of the tyres; has_burstable_tyres returns it
+set_dirt	116ea2f58a73cb9f	e+f	-	-	vehicle,dirt	Set the dirt level of the vehicle, 0 (clean) to 1
+set_fuel_tank_health	1c4136b3954d6e71	e+f	-	-	vehicle,health	Set the fuel tank health of the vehicle, 0 to 1; fuel_tank_health returns it
+set_interior_dirt	5575cdeb38c8b5a0	e+f	-	-	vehicle,dirt	Set the interior dirt level of the vehicle, 0 to 1
+set_keep_engine_on	17c5dc7ceab64580	e+b	-	-	vehicle,on	Keep the engine on (true) or let it stop (false) when the driver climbs out
+set_mud	9b34cd75b2ea1b68	e+f	-	-	vehicle,mud	Set the mud level of the vehicle; mud returns it
+set_stolen	200da36593cd037e	e+b	-	-	vehicle,on	Mark the vehicle as stolen (true) or not (false); is_stolen returns it
+top_speed	6ead60f401ad0cbb	e+	f	-	vehicle	Estimated top speed of the vehicle model; one value per model
+wheel_count	3ffeba819f9fd60a	e+	i	-	vehicle	Number of wheels of the vehicle model

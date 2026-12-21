@@ -1,0 +1,64 @@
+# Family U1: scalar integer arithmetic, bit operations, and scalar compares.
+# name	exactness
+# Decisions:
+# - Every row in U1 is exact (design section 6: scalar integer, bit operations, moves, selects, compares).
+# - s_and_b32 on the builder's table-address high half (AV_TABLEHI) keeping bits 7:0 folds to a move (design 5.11).
+# - s_brev_b32 constant-folds AV_CONST in step_u1_salu so literal samplers built with `s_brev_b32 sN, 40` stay AV_CONST (design 5.3).
+# - s_ff1_i32_b32 and s_bcnt1_i32_b32 refuse exec/vcc source operands (lane-mask reductions belong to S3/S4; design 8a).
+# - s_mov_b32 writing exec_lo checks check_src_mask so non-uniform literal lane masks (e.g. 0xffff0000) are refused (S4).
+s_mov_b32	exact
+s_movk_i32	exact
+s_or_b32	exact
+s_and_b32	exact
+s_lshr_b32	exact
+s_cmp_lg_u32	exact
+s_andn2_b32	exact
+s_xor_b32	exact
+s_cselect_b32	exact
+s_add_i32	exact
+s_add_u32	exact
+s_addc_u32	exact
+s_sub_i32	exact
+s_mul_i32	exact
+s_mul_hi_u32	exact
+s_lshl_b32	exact
+s_lshl_b64	exact
+s_bitset1_b32	exact
+s_max_i32	exact
+s_max_u32	exact
+s_bfm_b32	exact
+s_bfe_u32	exact
+s_addk_i32	exact
+s_cmpk_lg_i32	exact
+s_cmp_eq_u32	exact
+s_cmp_ge_u32	exact
+s_cmp_le_u32	exact
+s_cmp_lt_i32	exact
+s_cmp_gt_i32	exact
+s_cmp_lt_u32	exact
+s_cmp_gt_u32	exact
+s_brev_b32	exact
+s_mulk_i32	exact
+s_bfe_i32	exact
+s_ff1_i32_b32	exact
+s_min_u32	exact
+s_not_b32	exact
+s_cmpk_eq_i32	exact
+s_cmpk_eq_u32	exact
+s_bitset0_b32	exact
+s_ashr_i32	exact
+s_bcnt1_i32_b32	exact
+s_cmpk_gt_u32	exact
+s_cmp_ge_i32	exact
+s_cmpk_gt_i32	exact
+s_lshr_b64	exact
+s_flbit_i32_b32	exact
+s_min_i32	exact
+s_cmpk_lt_i32	exact
+s_cmpk_lt_u32	exact
+s_cmp_le_i32	exact
+s_abs_i32	exact
+s_cmpk_lg_u32	exact
+s_sub_u32	exact
+s_subb_u32	exact
+s_orn2_b32	exact

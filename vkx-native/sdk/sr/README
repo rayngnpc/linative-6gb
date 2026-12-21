@@ -1,0 +1,5 @@
+FSR 3.1 upscaling for vkx (host/gfx/vk_fsr.cpp), from the FidelityFX SDK 2.4.0 sources at build time.
+
+sr.cpp and tools/sr_shaders.py come from larp's fsr-vk (larp-native 21d12c97, crates/larp-gpu/fsr-vk), which the
+runner linked while it carried larp: GPL-3.0-or-later, like larp. build.py follows larp's fsr-vk/build.rs and
+sdk/fg/build.py. The SDK patch and portability headers are shared with frame generation in ../fsr-compat (MIT, AMD).
