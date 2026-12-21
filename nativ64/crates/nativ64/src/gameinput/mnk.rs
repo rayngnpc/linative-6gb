@@ -493,6 +493,8 @@ pub(super) struct Motion {
     blend: Option<(usize, u64, (f64, f64))>,
     cursor: (f32, f32, bool),
     sprint_since: Option<u64>,
+    /// When the last camera count arrived (a slow frame keeps counts still arriving: VODKA's rule).
+    last_motion: u64,
 }
 static SWALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
 
@@ -528,6 +530,7 @@ impl Motion {
     fn motion(&mut self, now: u64, dx: f64, dy: f64, sens: f32) {
         match (self.captured, self.context(now)) {
             (true, Title::Playing { wheel: false, .. }) => {
+                self.last_motion = now;
                 self.counts.0 += dx;
                 self.counts.1 += dy;
             }
@@ -540,7 +543,10 @@ impl Motion {
     fn pull(&mut self, now: u64, title: Title, block: usize, gated: bool) -> (f64, f64) {
         if self.sample.is_none_or(|(at, old)| old != title || now.saturating_sub(at) > CONTEXT_LIFETIME) {
             self.reset();
-        } else if self.sample.is_some_and(|(at, _)| now.saturating_sub(at) > CAMERA_GAP) {
+        } else if self.sample.is_some_and(|(at, _)| now.saturating_sub(at) > CAMERA_GAP)
+            && now.saturating_sub(self.last_motion) > CAMERA_GAP
+        {
+            // Only a burst that stopped is stale; motion still arriving across a slow frame turns the camera.
             self.clear_camera();
         }
         self.sample = Some((now, title));
@@ -896,6 +902,16 @@ mod tests {
         };
         assert_eq!(poll(241_000), 1., "120 ms, same open wheel");
         assert_eq!(poll(491_001), 0., "context expired");
+    }
+
+    #[test]
+    fn camera_gap_keeps_motion_still_arriving_across_a_slow_frame() {
+        let play = Title::Playing { seat: Seat::None, wheel: false };
+        let mut m = Motion { captured: true, ..Default::default() };
+        m.pull(0, play, 1, false);
+        m.motion(50_000, 2., 0., 1.);
+        m.motion(110_000, 3., 1., 1.);
+        assert_eq!(m.pull(180_000, play, 1, false), (5., 1.), "180 ms frame, mouse still moving");
     }
 
     #[test]
