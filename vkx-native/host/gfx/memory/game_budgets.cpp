@@ -412,7 +412,7 @@ std::optional<GameBudgets> DynamicBudgetController::step(const LiveVramSample& s
 
     const bool over_budget = effective_usage > sample.heap_budget;
     const bool active_pressure = sample.paged_bytes > 0 || over_budget || sample.under_pressure;
-    const uint64_t floor_pool = std::min(boot_pool_bytes_, kPressureFloorBytes);
+    const uint64_t floor_pool = std::min(boot_pool_bytes_, pressure_floor_bytes());
 
     // Smooth transient 100 ms desktop/RT jitter when not under acute pressure so single-sample dips do not cause
     // tighten/expand oscillation (RAGE evicting and re-detiling streamed textures). Under active pressure (paged,
@@ -671,10 +671,25 @@ bool DynamicBudgetController::would_tighten(const LiveVramSample& sample, uint64
     return next.has_value() && next->page_pool < current_pool_bytes_;
 }
 
+uint64_t DynamicBudgetController::pressure_floor_bytes() noexcept {
+    static const uint64_t floor = [] {
+        const char* v = std::getenv("NATIV64_VKX_POOL_FLOOR_MB");
+        if (!v || !*v)
+            return kPressureFloorBytes;
+        const uint64_t mib = std::strtoull(v, nullptr, 10);
+        const uint64_t bytes = align_down_64k(std::clamp<uint64_t>(mib << 20, 2048ull << 20, kPressureFloorBytes));
+        DIAG_ALWAYS(memory_pool_floor, "floor_mib=%llu asked=%s default_mib=%llu",
+                    static_cast<unsigned long long>(bytes >> 20), v,
+                    static_cast<unsigned long long>(kPressureFloorBytes >> 20));
+        return bytes;
+    }();
+    return floor;
+}
+
 std::optional<GameBudgets> DynamicBudgetController::on_oom(uint64_t deficit_bytes, uint64_t now_ns) noexcept {
     if (!enabled_ || boot_pool_bytes_ == 0 || deficit_bytes == 0)
         return std::nullopt;
-    const uint64_t floor_pool = std::min(boot_pool_bytes_, kPressureFloorBytes);
+    const uint64_t floor_pool = std::min(boot_pool_bytes_, pressure_floor_bytes());
     const double ratio = has_gpu_ratio_ ? vram_per_gpu_mapped_byte_ : vram_per_guest_byte_;
     const uint64_t scaled_drop =
         ratio > 0.0 ? static_cast<uint64_t>(static_cast<double>(deficit_bytes) / ratio) : deficit_bytes;

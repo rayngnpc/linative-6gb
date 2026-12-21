@@ -356,6 +356,9 @@ class DynamicBudgetController {
     // Never step below Series S's 3,977 MiB floor: below it the movie thread polls 0x144e7ac10 for a frame plane while
     // the loading screen waits on the movie, and a full pool never makes room (2/8 stalls at ~1.6 GiB vs 0/8 at floor).
     static constexpr uint64_t kPressureFloorBytes = kSeriesSBudgets.page_pool;
+    // The floor the steps use: NATIV64_VKX_POOL_FLOOR_MB (read once, 2048 to 3977 MiB) for a card too small for
+    // kPressureFloorBytes, at the loading-stall risk described above; kPressureFloorBytes when unset.
+    static uint64_t pressure_floor_bytes() noexcept;
     static constexpr uint64_t kPagedStepUnderUsedBytes = 256ull << 20;
     static constexpr double kMinVramPerGuestByte = 0.55;
     static constexpr double kMaxVramPerGuestByte = 1.25;
