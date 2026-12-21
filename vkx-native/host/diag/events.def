@@ -484,6 +484,7 @@ EV(gfx_capture_config, "gfx.capture_config", W, "-", "An opt-in frame capture se
 EV(gfx_capture_status, "gfx.capture_status", I, "-", "Opt-in frame capture configured, armed, or triggered by time window.", "-")
 EV(gfx_vram_census_write_failed, "gfx.vram_census_write_failed", W, "-", "Writing the opt-in placed VRAM census report failed.",
                                                             "path= and text= name the destination file and failure reason.")
+EV(gpu_rt_off, "gpu.rt_off", W, "-", "NATIV64_VKX_RT=off: no acceleration structure is built and every size asked is the minimum; rays find an empty scene, so ray-traced light, shadows and reflections are missing.", "-")
 EV(gpu_bvh_announce, "gpu.bvh_announce", I, "-", "Opt-in XboxBvhBuilder announced memory range trace.", "-")
 EV(gpu_bvh_check, "gpu.bvh_check", I, "-", "Checking-mode XboxBvhBuilder TLAS diagnostic sample.", "-")
 EV(gpu_bvh_anomaly, "gpu.bvh_anomaly", W, "-", "XboxBvhBuilder hook observed a bad CPU instance, meshlet IB probe failure, unknown postbuild info, missing compact size, or missing PrebuildInfo export.",

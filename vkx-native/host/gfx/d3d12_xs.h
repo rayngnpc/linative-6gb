@@ -237,6 +237,12 @@ void note_card_copy_back(void* com_list, uint64_t game_gpu_va, uint64_t bytes);
 // Native Vulkan RT build/rebuild/copy hooks (active whenever the device negotiated VK_KHR_ray_query +
 // VK_KHR_acceleration_structure + RtManager).
 bool native_rt_enabled() noexcept;
+// NATIV64_VKX_RT=off (read once): the structure builder's hooks build nothing and answer every size with the
+// minimum, so no acceleration structure holds card memory and rays find an empty scene (as VODKA's LARP_RT=off).
+bool rt_off() noexcept;
+// An 8-byte write of `value` to game memory at `game_gpu_va`, in the list's order on the card (the list's
+// Write64BitValueBottomOfPipe): the builder's postbuild answers when nothing is built (rt_off).
+void record_qword_write(void* com_list, uint64_t game_gpu_va, uint64_t value);
 // Single effective native-RT mode across provider identity, alias versioning, and warm certificates:
 // negotiated device state once gfx::start() has succeeded, or true before device creation.
 bool native_rt_effective(const VkBackendConfig& cfg = {}) noexcept;

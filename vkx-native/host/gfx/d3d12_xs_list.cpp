@@ -1238,6 +1238,15 @@ void note_card_writes(void* com_list, uint64_t game_gpu_va, uint64_t bytes) {
         ensure_recorder(static_cast<XsCommandList*>(com_list)).cmd_note_card_writes(game_gpu_va, bytes);
 }
 
+void record_qword_write(void* com_list, uint64_t game_gpu_va, uint64_t value) {
+    if (!com_list || !game_gpu_va)
+        return;
+    CmdWriteQword c{};
+    c.address = game_gpu_va;
+    c.value = value;
+    ensure_recorder(static_cast<XsCommandList*>(com_list)).cmd_write_qword(c);
+}
+
 void record_rt_build(void* com_list, RtBuildDesc desc) {
     auto* dev = active_device();
     if (!com_list || !dev || !dev->supports_native_rt())

@@ -825,6 +825,17 @@ bool native_rt_enabled() noexcept {
     return dev && dev->supports_native_rt();
 }
 
+bool rt_off() noexcept {
+    static const bool off = [] {
+        const char* v = std::getenv("NATIV64_VKX_RT");
+        const bool o = v && std::strcmp(v, "off") == 0;
+        if (o)
+            DIAG_ALWAYS(gpu_rt_off, "what=on builds=none sizes=256 scene=empty");
+        return o;
+    }();
+    return off;
+}
+
 bool native_rt_effective(const VkBackendConfig&) noexcept {
     if (const auto* dev = active_device())
         return dev->supports_native_rt();

@@ -48,6 +48,9 @@ std::unordered_map<uint64_t, uint64_t> g_bvh_in_flight_blas_gen;
 // Vulkan BLAS via VK_QUERY_TYPE_ACCELERATION_STRUCTURE_COMPACTED_SIZE_KHR and frees the large uncompacted guest
 // slot-2 BLAS allocation two frames later.
 constexpr uint64_t kSyntheticCompactBytes = 256ull;
+// NATIV64_VKX_RT=off (host::gfx::rt_off): every size answered and every postbuild size written, the D3D12
+// acceleration-structure alignment (VODKA's LARP_RT=off answers the same).
+constexpr uint64_t kRtOffBytes = 256ull;
 constexpr int32_t kEInvalidArg = static_cast<int32_t>(0x80070057u);
 
 void remember_bvh_size(uint64_t dest, uint64_t bytes, bool from_build, uint64_t synthetic_compact = 0) {
@@ -805,6 +808,21 @@ void record_native_build_desc(void* cmd_list, const D3D12BuildRaytracingDesc& d,
                               const D3D12XboxXdxrStreamDesc* stream_desc, uint32_t num_postbuild,
                               const D3D12RaytracingPostbuildInfoDesc* postbuild, uint64_t caller_pc,
                               uint32_t entry_kind, uint32_t batch_index, uint32_t batch_count) {
+    if (host::gfx::rt_off()) {
+        // Nothing is built (the destination is the minimum host_bvh_prebuild_info gave). A compacted-size or
+        // current-size answer still lands where the game reads it, in the list's order, so its compaction path sees
+        // the minimum and its Copy(COMPACT) is a no-op (wrap_copy_as).
+        auto* dev = host::gfx::active_device();
+        for (uint32_t i = 0; cmd_list && postbuild && i < num_postbuild; ++i) {
+            const auto& pb = postbuild[i];
+            if (!pb.dest_buffer || (pb.info_type != 0u && pb.info_type != 3u))
+                continue;
+            if (dev)
+                announce_written(dev->gpu_memory(), cmd_list, pb.dest_buffer, sizeof(uint64_t), "postbuild (rt off)");
+            host::gfx::record_qword_write(cmd_list, pb.dest_buffer, kRtOffBytes);
+        }
+        return;
+    }
     const char* callee = entry_kind == 0u ? "XboxBvhBuilder::BuildRaytracingAccelerationStructure"
                                           : "XboxBvhBuilder::BuildRaytracingAccelerationStructureBatched2X";
     const bool is_update = (d.inputs.flags & 0x20u) != 0u;
@@ -1033,7 +1051,8 @@ GFX_MS_ABI int32_t wrap_rehydrate_batched2x(void* /*builder*/, void* cmd_list, u
         remember_bvh_size(d.dest, dest_sz, /*from_build=*/false, 0ull);
         forget_compact_postbuild(d.dest);
     }
-    for (uint32_t i = 0; i < num_descs; ++i) {
+    // rt_off: the headers above still read as rehydrated, but no structure is made on the card.
+    for (uint32_t i = 0; i < num_descs && !host::gfx::rt_off(); ++i) {
         note_blas_in_flight(rt_builds[i].dest_va, dev->rt_manager().va_gen(rt_builds[i].dest_va));
         host::gfx::record_rt_rebuild_from_geometry(cmd_list, std::move(rt_builds[i]));
     }
@@ -1070,6 +1089,10 @@ GFX_MS_ABI void host_bvh_prebuild_info(void* /*builder*/, const D3D12BuildRaytra
     constexpr const char* kCallee = "XboxBvhBuilder::GetRaytracingAccelerationStructurePrebuildInfo";
     const char* why = nullptr;
     D3D12RaytracingPrebuildInfo info{};
+    if (host::gfx::rt_off() && inputs && out) {
+        *out = {kRtOffBytes, kRtOffBytes, kRtOffBytes};
+        return;
+    }
     if (!inputs || !out)
         why = "null_inputs_or_info";
     else if (stream_desc && stream_desc->size_in_bytes != 0)
@@ -1099,6 +1122,8 @@ GFX_MS_ABI void host_bvh_set_64bit_morton_codes(void* /*builder*/, bool /*enable
 GFX_MS_ABI void wrap_copy_as(void*, void* cmd_list, uint64_t dest, uint64_t src, uint32_t mode) {
     const uint64_t pc = reinterpret_cast<uint64_t>(__builtin_return_address(0));
     constexpr const char* kCallee = "XboxBvhBuilder::CopyRaytracingAccelerationStructure";
+    if (host::gfx::rt_off())
+        return; // nothing was built to copy (record_native_build_desc)
     auto* dev = host::gfx::active_device();
     if (!dev || !host::gfx::native_rt_enabled() || !cmd_list)
         stop_unsupported_rt("copy_as", !cmd_list ? "null_cmd_list" : "native_rt_unavailable", kCallee, pc, dest, src,
