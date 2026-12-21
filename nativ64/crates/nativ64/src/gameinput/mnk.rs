@@ -490,13 +490,20 @@ pub(super) struct Motion {
     pub(super) captured: bool,
     sample: Option<(u64, Title)>,
     counts: (f64, f64),
-    blend: Option<(usize, u64, (f64, f64))>,
+    blend: Option<(usize, u64, u32, (f64, f64))>,
     cursor: (f32, f32, bool),
     sprint_since: Option<u64>,
     /// When the last camera count arrived (a slow frame keeps counts still arriving: VODKA's rule).
     last_motion: u64,
 }
 static SWALLOWED: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+/// The title's engine time (ms) of the look under way, 0 unknown ([`set_engine_ms`]).
+static ENGINE_MS: AtomicU32 = AtomicU32::new(0);
+
+/// The title's engine time for the next [`camera_pull`]: looks of one tick share a delta.
+pub fn set_engine_ms(ms: u32) {
+    ENGINE_MS.store(ms, Ordering::Relaxed);
+}
 
 impl Motion {
     pub(super) fn reset(&mut self) {
@@ -557,11 +564,17 @@ impl Motion {
         if !matches!(title, Title::Playing { wheel: false, .. }) {
             return (0.0, 0.0);
         }
-        if self.blend.is_some_and(|(first, at, _)| first != block && now.saturating_sub(at) < 1500) {
-            return self.blend.take().unwrap().2;
+        // Cameras blending in one engine tick share the delta (VODKA's same_tick): at a slow frame
+        // the second camera's look can run well over 1.5 ms after the first.
+        let tick = ENGINE_MS.load(Ordering::Relaxed);
+        if self.blend.is_some_and(|(first, at, ms, _)| {
+            let dt = now.saturating_sub(at);
+            first != block && (dt < 1500 || (tick != 0 && tick == ms && dt < 50_000))
+        }) {
+            return self.blend.take().unwrap().3;
         }
         let delta = std::mem::take(&mut self.counts);
-        self.blend = Some((block, now, delta));
+        self.blend = Some((block, now, tick, delta));
         delta
     }
 }
@@ -912,6 +925,18 @@ mod tests {
         m.motion(50_000, 2., 0., 1.);
         m.motion(110_000, 3., 1., 1.);
         assert_eq!(m.pull(180_000, play, 1, false), (5., 1.), "180 ms frame, mouse still moving");
+    }
+
+    #[test]
+    fn blending_cameras_of_one_engine_tick_share_the_delta_at_a_slow_frame() {
+        let play = Title::Playing { seat: Seat::None, wheel: false };
+        let mut m = Motion { captured: true, ..Default::default() };
+        m.pull(0, play, 1, false);
+        m.motion(10, 6., 2., 1.);
+        set_engine_ms(500);
+        assert_eq!(m.pull(20, play, 1, false), (6., 2.));
+        assert_eq!(m.pull(20 + 9_000, play, 2, false), (6., 2.), "same tick, 9 ms later");
+        set_engine_ms(0);
     }
 
     #[test]

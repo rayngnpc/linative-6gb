@@ -93,6 +93,8 @@ unsafe extern "win64" fn look_returned(_rax: u64, slot: *mut u64) {
     unsafe { *slot = ret };
     let base = BASE.load(Ordering::Acquire) as usize;
     let context = unsafe { sample(base) };
+    // SAFETY: `base + ENGINE_TIME_MS` lies inside the known build's `.data` (as in add_look).
+    mnk::set_engine_ms(if base != 0 { unsafe { ((base + ENGINE_TIME_MS) as *const u32).read_unaligned() } } else { 0 });
     let (dx, dy) = mnk::camera_pull(context, block as usize);
     if dx == 0.0 && dy == 0.0 {
         return;
