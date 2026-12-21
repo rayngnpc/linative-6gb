@@ -1,0 +1,32 @@
+# Builds only the runner (vkx renderer + nativ64-run) on Arch Linux, the release's own base (glibc 2.44).
+# The launcher, mods, FSR 4 sidecar and packaging come from the matching release; only nativ64-run is swapped.
+name: build-runner
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
+jobs:
+  runner:
+    runs-on: ubuntu-latest
+    container: archlinux:latest
+    steps:
+      - name: Packages
+        run: |
+          pacman -Syu --noconfirm --needed base-devel git curl patch clang ninja cmake rustup python pkgconf \
+            vulkan-headers vulkan-icd-loader zlib zstd liburing sdl3 spirv-tools shaderc glslang
+          ldd --version | head -1
+      - uses: actions/checkout@v4
+      - name: Build vkx and nativ64-run
+        run: |
+          git config --global --add safe.directory "$GITHUB_WORKSPACE"
+          bash -c 'source ./build.sh; mkdir -p "$BUILD" "$STAGE"; rust; dxc; upscaler_sdks; vkx; runner'
+      - name: Check the binary's glibc needs
+        run: |
+          b=build/stage/nativ64/target/larp/release/nativ64-run
+          sha256sum "$b"
+          objdump -T "$b" | grep -o 'GLIBC_[0-9.]*' | sort -uV | tail -1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: nativ64-run-${{ github.sha }}
+          path: build/stage/nativ64/target/larp/release/nativ64-run
+          if-no-files-found: error
